@@ -1,0 +1,26 @@
+# Normalize text files to LF in the repository
+* text=auto eol=lf
+
+# Windows batch scripts keep CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.ttf binary
+*.woff binary
+*.woff2 binary
+*.so binary
+*.dll binary
+*.dylib binary
+*.jar binary
+*.aab binary
+*.apk binary
+*.jks binary
+*.keystore binary
+*.7z binary
+*.zip binary

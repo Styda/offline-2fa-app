@@ -1,0 +1,12 @@
+{
+  "Version": 1,
+  "RequiresPassword": true,
+  "ProtectionMode": "password",
+  "Salt": "UFoGEWLQAkNrNSs3hLL4Iw==",
+  "Nonce": "xWYSwCOrZXlrSsuQ",
+  "Ciphertext": "g48Og0q7hiQY/xwtb6T0kNapMsiwOiPBzsy8HXmS6jrTmsniNFc=",
+  "Tag": "6Apdh\u002BINxAXysDS6EWfG0A==",
+  "MemorySizeKb": 65536,
+  "Iterations": 3,
+  "Parallelism": 4
+}

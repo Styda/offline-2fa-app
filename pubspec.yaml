@@ -1,0 +1,33 @@
+name: offline_2fa_app
+description: "Offline TOTP authenticator for Android, compatible with the Windows app's .2fav vault format."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  material_ui: ^1.1.0
+  cupertino_ui: ^1.1.8
+  crypto: ^3.0.8
+  cryptography: ^2.9.0
+  ffi: ^2.2.0
+  file_picker: ^13.6.3
+  image: ^4.13.1
+  mobile_scanner: ^7.5.1
+  path_provider: ^2.1.7
+  qr_flutter: ^4.1.0
+  shared_preferences: ^2.5.6
+  zxing2: ^0.2.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

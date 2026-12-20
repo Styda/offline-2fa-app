@@ -1,0 +1,12 @@
+{
+  "Version": 1,
+  "RequiresPassword": true,
+  "ProtectionMode": "password",
+  "Salt": "QEFCQ0RFRkdISUpLTE1OTw==",
+  "Nonce": "cHFyc3R1dnd4eXp7",
+  "Ciphertext": "lPKmWXe2QVoZ1nSIF19x58Wyh+g/Fth0ZPqOveHX1DsFptHPGHc1+n1wp+fLlua9KAQfF0mxNOpaFvxm0thV0awpwfKKZi4erVswOelQH/m5POctRWTSrzri510CAdExA32olFgqftmAemGXu/0HfedEOdTegBxv15t/KFBooF2Nu8JTeJu0OAxkczT8ljST0m1XqKgQGZhnuDkK24v6cgOfJ2mky2iqQk8DCVyccGzcXGFEPwAu5X7+tZeREWficDkKGc5QfzmiyLkGttSsoFAshVU1Nb0Gj9cOwXAD9Vq9W8JSDDq9hE68RvLMjzAziXTvYJ2pj5cbCdwkLd7IsoiJCMxhXSGbdztK5lT1EccI2uCpjmRes7D4y/JPI7cxKNa9CmqrCBg6hP7Mficoon+RYKhAn9rg/GtP3p1sQHtHRFns8XARY6cblUa/48S4eV7Ge3Tlmoi45IdbKWFhaP4GViMJiyDq+zoMZ5HEw84YMa8ORyPOwBR4f221xauSzq7lRNyzUfIUlN6Ic8sVxYS66JsaOxBFnJ7MI7IREcsmyBmvBN+EI6d8An2mgYP39vJ7N/l7YhRWFBriC04gW2sHIV2KGf6aqOcuEEOSj5Kn1Fz5x/Z2skj620YWikeQkvLT6WOagk8re0oAUVQwij3Gkb5xbjkWBJBI4MuXRv4gF5h6kSV9NgkPVq21aQ54EB/EdKQyaYDpneFJFfOcwiUiv3xQrP7tZGSMjBQXK0z0PhF60+6m8g==",
+  "Tag": "Uj4lcpaQHS7QPgrwzY3HPA==",
+  "MemorySizeKb": 16384,
+  "Iterations": 2,
+  "Parallelism": 2
+}
