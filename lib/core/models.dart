@@ -1,5 +1,19 @@
 import 'dart:math';
 
+import 'base32.dart';
+
+export 'vault_payload.dart';
+
+enum EntryValidationIssue {
+  idRequired,
+  accountNameRequired,
+  secretRequired,
+  invalidSecret,
+  digitsOutOfRange,
+  periodOutOfRange,
+  invalidOtpAuthUri,
+}
+
 enum TotpAlgorithm {
   sha1(0, 'SHA1'),
   sha256(1, 'SHA256'),
@@ -46,20 +60,44 @@ class TotpEntry {
   })  : id = id ?? generateId(),
         createdAtUtc = (createdAtUtc ?? DateTime.now().toUtc()).toUtc();
 
-  String id;
-  String issuer;
-  String accountName;
-  String secret;
-  int digits;
-  int period;
-  TotpAlgorithm algorithm;
-  DateTime createdAtUtc;
+  final String id;
+  final String issuer;
+  final String accountName;
+  final String secret;
+  final int digits;
+  final int period;
+  final TotpAlgorithm algorithm;
+  final DateTime createdAtUtc;
 
   static String generateId() {
     final random = Random.secure();
     return List<int>.generate(16, (_) => random.nextInt(256))
         .map((b) => b.toRadixString(16).padLeft(2, '0'))
         .join();
+  }
+
+  EntryValidationIssue? validate({bool requireId = false}) {
+    if (requireId && id.trim().isEmpty) {
+      return EntryValidationIssue.idRequired;
+    }
+    if (accountName.trim().isEmpty) {
+      return EntryValidationIssue.accountNameRequired;
+    }
+    if (digits < 6 || digits > 8) {
+      return EntryValidationIssue.digitsOutOfRange;
+    }
+    if (period <= 0) {
+      return EntryValidationIssue.periodOutOfRange;
+    }
+    if (secret.trim().isEmpty) {
+      return EntryValidationIssue.secretRequired;
+    }
+    try {
+      Base32.decode(secret);
+    } on FormatException {
+      return EntryValidationIssue.invalidSecret;
+    }
+    return null;
   }
 
   TotpEntry copyWith({
@@ -96,14 +134,6 @@ class TotpEntry {
       'CreatedAtUtc': createdAtUtc.toUtc().toIso8601String(),
     };
   }
-}
-
-class VaultPayload {
-  VaultPayload({this.version = 1, List<TotpEntry>? entries})
-      : entries = entries ?? <TotpEntry>[];
-
-  int version;
-  List<TotpEntry> entries;
 }
 
 class VaultEnvelope {

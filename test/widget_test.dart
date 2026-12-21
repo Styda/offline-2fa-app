@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:offline_2fa_app/app.dart';
 import 'package:offline_2fa_app/core/models.dart';
+import 'package:offline_2fa_app/platform/file_exchange.dart';
 import 'package:offline_2fa_app/platform/platform_bridge.dart';
 import 'package:offline_2fa_app/state/app_controller.dart';
 import 'package:offline_2fa_app/state/app_settings.dart';
@@ -12,59 +14,39 @@ import 'package:offline_2fa_app/ui/settings_page.dart';
 import 'package:offline_2fa_app/ui/unlock_page.dart';
 import 'package:offline_2fa_app/ui/vault_page.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-
-import 'controller_test.dart' show FakeFileExchange;
 import 'package:shared_preferences/shared_preferences.dart';
 
-class FakePlatformBridge extends PlatformBridge {
-  int unlockCalls = 0;
-  final List<String> copied = [];
-  final List<String> cleared = [];
-
-  @override
-  Future<BiometricAvailability> biometricAvailability() async =>
-      BiometricAvailability.available;
-
-  @override
-  Future<bool> biometricHasEnrollment() async => true;
-
-  @override
-  Future<BiometricUnlockResult> biometricUnlock({
-    required String title,
-    required String cancel,
-  }) async {
-    unlockCalls++;
-    return const BiometricUnlockResult(BiometricUnlockStatus.cancelled);
-  }
-
-  @override
-  Future<void> copySensitive(String text) async {
-    copied.add(text);
-  }
-
-  @override
-  Future<bool> clearClipboardIfMatches(String text) async {
-    cleared.add(text);
-    return true;
-  }
-}
+import 'fakes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  late Directory tempDir;
+  late InMemoryPlatformBridge bridge;
+  late FakeFileExchange fileExchange;
   late AppController controller;
 
-  setUp(() {
+  setUp(() async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
-    controller = AppController(fileExchange: FakeFileExchange());
-    controller.phase = VaultPhase.unlocked;
-    controller.entries = [
+    tempDir = await Directory.systemTemp.createTemp('offline_2fa_widget_');
+    bridge = InMemoryPlatformBridge();
+    fileExchange = FakeFileExchange();
+    controller = AppController(
+      bridge: bridge,
+      fileExchange: fileExchange,
+      supportDirectoryProvider: () async => tempDir,
+    );
+    await controller.init();
+    await controller.createVault('master-pass');
+    await controller.addEntry(
       TotpEntry(
         id: 'entry-1',
         issuer: 'GitHub',
         accountName: 'alice@example.com',
         secret: 'JBSWY3DPEHPK3PXP',
       ),
+    );
+    await controller.addEntry(
       TotpEntry(
         id: 'entry-2',
         issuer: '',
@@ -73,12 +55,14 @@ void main() {
         digits: 8,
         algorithm: TotpAlgorithm.sha256,
       ),
-    ];
-    controller.quickUnlockVault = false;
+    );
   });
 
-  tearDown(() {
+  tearDown(() async {
     controller.dispose();
+    if (tempDir.existsSync()) {
+      await tempDir.delete(recursive: true);
+    }
   });
 
   Widget wrap(Widget child) {
@@ -120,7 +104,7 @@ void main() {
   });
 
   testWidgets('empty vault shows guidance and add button', (tester) async {
-    controller.entries = [];
+    await tester.runAsync(() => controller.clearAllEntries());
     await tester.pumpWidget(wrap(const VaultPage()));
     await tester.pump(const Duration(milliseconds: 50));
 
@@ -175,6 +159,26 @@ void main() {
     expect(find.text('Clear vault'), findsOneWidget);
   });
 
+  testWidgets('import vault rejects files without the .2fav extension', (tester) async {
+    fileExchange.nextVaultFile = PickedFileData(
+      name: 'not-a-vault.txt',
+      bytes: Uint8List.fromList([1, 2, 3]),
+    );
+    await tester.pumpWidget(wrap(const SettingsPage()));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final scrollable = find.byType(Scrollable).first;
+    await tester.scrollUntilVisible(find.text('Import vault'), 100, scrollable: scrollable);
+    await tester.ensureVisible(find.text('Import vault'));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('Import vault'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('Only .2fav vault files can be imported.'), findsOneWidget);
+    expect(find.textContaining('overwrite the current vault'), findsNothing);
+  });
+
   testWidgets('theme mode defaults to system and can be changed in settings', (tester) async {
     expect(controller.settings.themeMode, AppThemeMode.system);
     await tester.pumpWidget(wrap(const SettingsPage()));
@@ -190,15 +194,30 @@ void main() {
   });
 
   testWidgets('unlock page triggers biometric prompt automatically', (tester) async {
-    final bridge = FakePlatformBridge();
-    final biometricController = AppController(
-      bridge: bridge,
-      fileExchange: FakeFileExchange(),
+    final biometricBridge = InMemoryPlatformBridge(
+      availability: BiometricAvailability.available,
     );
-    addTearDown(biometricController.dispose);
-    biometricController.phase = VaultPhase.locked;
-    biometricController.hasBiometricEnrollment = true;
-    biometricController.biometricAvailability = BiometricAvailability.available;
+    late Directory biometricDir;
+    late AppController biometricController;
+    await tester.runAsync(() async {
+      biometricDir = await Directory.systemTemp.createTemp('offline_2fa_bio_');
+      biometricController = AppController(
+        bridge: biometricBridge,
+        fileExchange: FakeFileExchange(),
+        supportDirectoryProvider: () async => biometricDir,
+      );
+      await biometricController.init();
+      await biometricController.createVault('master-pass');
+      await biometricController.enableBiometricUnlock();
+      await biometricController.lock();
+      biometricBridge.unlockStatusOverride = BiometricUnlockStatus.cancelled;
+    });
+    addTearDown(() async {
+      biometricController.dispose();
+      if (biometricDir.existsSync()) {
+        await biometricDir.delete(recursive: true);
+      }
+    });
 
     await tester.pumpWidget(
       AppScope(
@@ -208,7 +227,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
-    expect(bridge.unlockCalls, 1);
+    expect(biometricBridge.unlockCalls, 1);
     expect(find.text('2FA Authenticator'), findsOneWidget);
 
     final retryButton = find.widgetWithText(OutlinedButton, 'Unlock with fingerprint / face');
@@ -216,7 +235,7 @@ void main() {
     await tester.tap(retryButton);
     await tester.pump();
     await tester.pump();
-    expect(bridge.unlockCalls, 2);
+    expect(biometricBridge.unlockCalls, 2);
   });
 
   testWidgets('app theme follows system by default and applies chosen mode', (tester) async {
@@ -224,6 +243,7 @@ void main() {
       '${Directory.systemTemp.path}${Platform.pathSeparator}offline_2fa_theme_missing',
     );
     final themeController = AppController(
+      bridge: InMemoryPlatformBridge(),
       fileExchange: FakeFileExchange(),
       supportDirectoryProvider: () async => missingDir,
     );
@@ -246,21 +266,21 @@ void main() {
   });
 
   testWidgets('clipboard auto-clear after copy does not emit a new status', (tester) async {
-    final bridge = FakePlatformBridge();
+    final clipboardBridge = InMemoryPlatformBridge();
     final clipboardController = AppController(
-      bridge: bridge,
+      bridge: clipboardBridge,
       fileExchange: FakeFileExchange(),
     );
     addTearDown(clipboardController.dispose);
 
     await clipboardController.copySensitiveText('123456', copiedStatusKey: 'codeCopied');
-    expect(bridge.copied, ['123456']);
+    expect(clipboardBridge.copied, ['123456']);
     expect(clipboardController.statusKey, 'codeCopied');
     final serialAfterCopy = clipboardController.statusSerial;
 
     await tester.pump(const Duration(seconds: 21));
     await tester.pump();
-    expect(bridge.cleared, ['123456']);
+    expect(clipboardBridge.cleared, ['123456']);
     expect(clipboardController.statusKey, 'codeCopied');
     expect(clipboardController.statusSerial, serialAfterCopy);
   });

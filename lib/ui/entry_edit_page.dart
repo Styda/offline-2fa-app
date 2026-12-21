@@ -1,6 +1,5 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../core/base32.dart';
 import '../core/models.dart';
 import '../state/app_controller.dart';
 import '../app.dart';
@@ -34,8 +33,8 @@ class _EntryEditPageState extends State<EntryEditPage> {
     _accountController = TextEditingController(text: existing?.accountName ?? '');
     _secretController = TextEditingController(text: existing?.secret ?? '');
     if (existing != null) {
-      _digits = existing.digits == 8 ? 8 : 6;
-      _period = existing.period == 60 ? 60 : 30;
+      _digits = existing.digits;
+      _period = existing.period;
       _algorithm = existing.algorithm;
     }
   }
@@ -51,49 +50,25 @@ class _EntryEditPageState extends State<EntryEditPage> {
   Future<void> _save() async {
     final controller = AppScope.read(context);
     final t = controller.text;
-    final account = _accountController.text.trim();
-    if (account.isEmpty) {
-      await showMessageDialog(
-        context,
-        title: t['addEntryTitle'],
-        message: t['accountRequired'],
-      );
-      return;
-    }
-
-    final TotpEntry entry;
-    if (_isEditing) {
-      entry = widget.existing!.copyWith(
-        issuer: _issuerController.text.trim(),
-        accountName: account,
-      );
-    } else {
-      final secret = _secretController.text.trim();
-      try {
-        Base32.decode(secret);
-      } on FormatException {
-        await showMessageDialog(
-          context,
-          title: t['addEntryTitle'],
-          message: t['secretInvalid'],
-        );
-        return;
-      }
-      entry = TotpEntry(
-        issuer: _issuerController.text.trim(),
-        accountName: account,
-        secret: secret,
-        digits: _digits,
-        period: _period,
-        algorithm: _algorithm,
-      );
-    }
 
     setState(() => _submitting = true);
     try {
       final outcome = _isEditing
-          ? await controller.updateEntry(entry)
-          : await controller.addEntry(entry);
+          ? await controller.editEntryLabel(
+              widget.existing!.id,
+              issuer: _issuerController.text,
+              accountName: _accountController.text,
+            )
+          : await controller.addEntry(
+              TotpEntry(
+                issuer: _issuerController.text,
+                accountName: _accountController.text,
+                secret: _secretController.text,
+                digits: _digits,
+                period: _period,
+                algorithm: _algorithm,
+              ),
+            );
       if (!mounted) {
         return;
       }
@@ -114,6 +89,16 @@ class _EntryEditPageState extends State<EntryEditPage> {
         setState(() => _submitting = false);
       }
     }
+  }
+
+  List<int> _digitOptions() {
+    final values = <int>{6, 8, _digits}.toList()..sort();
+    return values;
+  }
+
+  List<int> _periodOptions() {
+    final values = <int>{30, 60, _period}.toList()..sort();
+    return values;
   }
 
   @override
@@ -186,9 +171,9 @@ class _EntryEditPageState extends State<EntryEditPage> {
                   helperText: editableParams ? t['digitsHint'] : null,
                   helperMaxLines: 3,
                 ),
-                items: const [
-                  DropdownMenuItem(value: 6, child: Text('6')),
-                  DropdownMenuItem(value: 8, child: Text('8')),
+                items: [
+                  for (final value in _digitOptions())
+                    DropdownMenuItem(value: value, child: Text('$value')),
                 ],
                 onChanged: editableParams
                     ? (value) => setState(() => _digits = value ?? 6)
@@ -202,9 +187,9 @@ class _EntryEditPageState extends State<EntryEditPage> {
                   helperText: editableParams ? t['periodHint'] : null,
                   helperMaxLines: 3,
                 ),
-                items: const [
-                  DropdownMenuItem(value: 30, child: Text('30')),
-                  DropdownMenuItem(value: 60, child: Text('60')),
+                items: [
+                  for (final value in _periodOptions())
+                    DropdownMenuItem(value: value, child: Text('$value')),
                 ],
                 onChanged: editableParams
                     ? (value) => setState(() => _period = value ?? 30)

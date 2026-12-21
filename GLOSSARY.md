@@ -49,6 +49,9 @@ _Avoid_: Android 快速解锁
 **Biometric Unlock（生物识别解锁）**:
 The Android convenience unlock for a password-protected **Vault**. The **Vault** file stays in password protection mode; a device-bound copy of its unlock key is released only after the device confirms the user's fingerprint or face.
 
+**Auto-Lock（自动锁定）**:
+Automatic locking of an unlocked **Vault** to clear its in-memory **Entries** and unlock secret when the device screen turns off, when the app stays in the background past the configured grace period, or after prolonged foreground inactivity.
+
 **Vault Location（密钥库位置）**:
 Where a **Vault** file lives. On Windows it is a folder next to the executable; on Android it is the app-private storage area.
 _Avoid_: vault path, storage folder

@@ -1,46 +1,38 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_2fa_app/core/models.dart';
 import 'package:offline_2fa_app/core/vault_crypto.dart';
-import 'package:offline_2fa_app/core/vault_store.dart';
 import 'package:offline_2fa_app/platform/file_exchange.dart';
+import 'package:offline_2fa_app/platform/platform_bridge.dart';
 import 'package:offline_2fa_app/state/app_controller.dart';
 import 'package:offline_2fa_app/state/app_settings.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class FakeFileExchange implements FileExchange {
-  PickedFileData? nextVaultFile;
-  PickedFileData? nextImageFile;
-  bool saveResult = true;
-  final List<({String fileName, Uint8List bytes})> saved = [];
-
-  @override
-  Future<PickedFileData?> pickVaultFile() async => nextVaultFile;
-
-  @override
-  Future<PickedFileData?> pickImageFile() async => nextImageFile;
-
-  @override
-  Future<bool> saveFile({required String fileName, required Uint8List bytes}) async {
-    saved.add((fileName: fileName, bytes: bytes));
-    return saveResult;
-  }
-}
+import 'fakes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Directory tempDir;
   late FakeFileExchange fileExchange;
+  late InMemoryPlatformBridge bridge;
+  late DateTime fakeNow;
   late AppController controller;
 
-  Future<AppController> createController() async {
+  Future<AppController> createController({
+    BiometricAvailability availability = BiometricAvailability.notSupported,
+  }) async {
+    bridge.availability = availability;
     final result = AppController(
+      bridge: bridge,
       fileExchange: fileExchange,
       supportDirectoryProvider: () async => tempDir,
+      clock: () => fakeNow,
     );
     await result.init();
     return result;
@@ -50,6 +42,8 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     tempDir = await Directory.systemTemp.createTemp('offline_2fa_controller_');
     fileExchange = FakeFileExchange();
+    bridge = InMemoryPlatformBridge();
+    fakeNow = DateTime.utc(2026, 6, 1, 12, 0, 0);
   });
 
   tearDown(() async {
@@ -76,6 +70,17 @@ void main() {
       accountName: 'alice',
       secret: 'JBSWY3DPEHPK3PXP',
     );
+    expect(
+      await controller.addEntry(TotpEntry(accountName: ' ', secret: 'JBSWY3DPEHPK3PXP')),
+      EntryAddOutcome.invalid,
+    );
+    expect(controller.statusKey, 'accountRequired');
+    expect(
+      await controller.addEntry(TotpEntry(accountName: 'alice', secret: 'not-base32!')),
+      EntryAddOutcome.invalid,
+    );
+    expect(controller.statusKey, 'secretInvalid');
+
     expect(await controller.addEntry(entry), EntryAddOutcome.added);
     expect(controller.entries.length, 1);
 
@@ -97,8 +102,15 @@ void main() {
     expect(controller.entries.first.id, second.id);
     expect(await controller.moveEntry(second.id, -5), isFalse);
 
-    final updated = controller.entries.last.copyWith(accountName: 'alice-renamed');
-    expect(await controller.updateEntry(updated), EntryAddOutcome.added);
+    final targetId = controller.entries.last.id;
+    expect(
+      await controller.editEntryLabel(
+        targetId,
+        issuer: 'GitHub',
+        accountName: 'alice-renamed',
+      ),
+      EntryAddOutcome.added,
+    );
     expect(controller.entries.last.accountName, 'alice-renamed');
 
     expect(await controller.importOtpAuthUri('not a uri'), EntryAddOutcome.invalid);
@@ -142,6 +154,12 @@ void main() {
       TotpEntry(issuer: 'Exporter', accountName: 'demo', secret: 'JBSWY3DPEHPK3PXP'),
     );
 
+    // Backup export always enforces a non-empty Master Password.
+    expect(await controller.exportBackup('', 'empty-pass.2fav'), isFalse);
+    expect(controller.statusKey, 'passwordRequired');
+    expect(await controller.exportBackup('   ', 'space-pass.2fav'), isFalse);
+    expect(fileExchange.saved, isEmpty);
+
     expect(await controller.exportBackup('backup-pass', 'test-backup.2fav'), isTrue);
     expect(fileExchange.saved.length, 1);
     final saved = fileExchange.saved.single;
@@ -151,23 +169,32 @@ void main() {
     final exportedPayload = await VaultCrypto().decrypt(exportedText, 'backup-pass');
     expect(exportedPayload.entries.single.issuer, 'Exporter');
 
-    final windowsSnapshot = VaultSnapshot(
-      fixture('windows_default_password.2fav'),
-      VaultCrypto().parseEnvelope(fixture('windows_default_password.2fav')),
-    );
-    final file = PickedFileData(
-      name: 'windows_default_password.2fav',
-      bytes: Uint8List.fromList(utf8.encode(windowsSnapshot.encryptedJson)),
+    final invalidFile = PickedFileData(
+      name: 'corrupt.2fav',
+      bytes: Uint8List.fromList(utf8.encode('not-a-vault')),
     );
     expect(
-      await controller.applyImportedSnapshot(file, windowsSnapshot, 'wrong'),
-      isFalse,
+      await controller.importBackup(invalidFile),
+      VaultImportStatus.invalidFormat,
+    );
+
+    final file = PickedFileData(
+      name: 'windows_default_password.2fav',
+      bytes: Uint8List.fromList(utf8.encode(fixture('windows_default_password.2fav'))),
+    );
+    expect(
+      await controller.importBackup(file),
+      VaultImportStatus.passwordRequired,
+    );
+    expect(
+      await controller.importBackup(file, sourcePassword: 'wrong'),
+      VaultImportStatus.wrongPassword,
     );
     expect(controller.entries.length, 1);
 
     expect(
-      await controller.applyImportedSnapshot(file, windowsSnapshot, 'P@ssw0rd!测试'),
-      isTrue,
+      await controller.importBackup(file, sourcePassword: 'P@ssw0rd!测试'),
+      VaultImportStatus.imported,
     );
     expect(controller.entries.length, 3);
     expect(controller.entries.first.issuer, 'Microsoft');
@@ -243,5 +270,129 @@ void main() {
     await controller.updateThemeMode(AppThemeMode.dark);
     final reloaded = await SettingsStore().load();
     expect(reloaded.themeMode, AppThemeMode.dark);
+  });
+
+  test('biometric unlock lifecycle: enable, unlock, preserve on import/clear, invalidate on password change and reset', () async {
+    controller = await createController(
+      availability: BiometricAvailability.available,
+    );
+    await controller.createVault('master-pass');
+    expect(controller.shouldPromptBiometric, isTrue);
+    expect(controller.canUseBiometricUnlock, isTrue);
+
+    await controller.markBiometricPromptHandled();
+    expect(controller.shouldPromptBiometric, isFalse);
+
+    // Cancelled enrollment keeps biometric disabled.
+    bridge.enableResult = false;
+    expect(await controller.enableBiometricUnlock(), isFalse);
+    expect(controller.hasBiometricEnrollment, isFalse);
+    expect(controller.statusKey, 'biometricEnableCancelled');
+
+    // Successful enrollment unlocks the locked vault via biometric.
+    bridge.enableResult = true;
+    expect(await controller.enableBiometricUnlock(), isTrue);
+    expect(controller.hasBiometricEnrollment, isTrue);
+    expect(controller.statusKey, 'biometricEnabledStatus');
+
+    await controller.lock();
+    expect(controller.biometricUnlockReady, isTrue);
+    expect(await controller.unlockWithBiometric(), isTrue);
+    expect(controller.phase, VaultPhase.unlocked);
+
+    // Import and clearAllEntries preserve Master Password and biometric enrollment (ADR 0002).
+    final importFile = PickedFileData(
+      name: 'windows_quick_unlock.2fav',
+      bytes: Uint8List.fromList(utf8.encode(fixture('windows_quick_unlock.2fav'))),
+    );
+    expect(
+      await controller.importBackup(importFile),
+      VaultImportStatus.imported,
+    );
+    expect(controller.hasBiometricEnrollment, isTrue);
+    expect(await controller.clearAllEntries(), isTrue);
+    expect(controller.hasBiometricEnrollment, isTrue);
+
+    // Changing Master Password invalidates biometric enrollment.
+    await controller.changeMasterPassword('new-master-pass');
+    expect(controller.hasBiometricEnrollment, isFalse);
+    expect(bridge.hasStoredSecret, isFalse);
+    expect(controller.statusKey, 'biometricDisabledByChange');
+
+    // Re-enable, then simulate Keystore invalidation on unlock.
+    expect(await controller.enableBiometricUnlock(), isTrue);
+    await controller.lock();
+    bridge.unlockStatusOverride = BiometricUnlockStatus.invalidated;
+    expect(await controller.unlockWithBiometric(), isFalse);
+    expect(controller.hasBiometricEnrollment, isFalse);
+    expect(controller.unlockErrorKey, 'biometricInvalidated');
+
+    // Re-enable, then resetVault disables biometric enrollment.
+    bridge.unlockStatusOverride = null;
+    expect(await controller.unlockWithPassword('new-master-pass'), isTrue);
+    expect(await controller.enableBiometricUnlock(), isTrue);
+    await controller.resetVault();
+    expect(controller.phase, VaultPhase.noVault);
+    expect(controller.hasBiometricEnrollment, isFalse);
+    expect(bridge.hasStoredSecret, isFalse);
+  });
+
+  test('biometric unlock invalidates enrollment when stored secret no longer decrypts vault', () async {
+    controller = await createController(
+      availability: BiometricAvailability.available,
+    );
+    await controller.createVault('master-pass');
+    expect(await controller.enableBiometricUnlock(), isTrue);
+    await controller.lock();
+
+    // Overwrite the vault file with a different password behind Keystore's back.
+    final reencrypted = await VaultCrypto().encrypt(VaultPayload(), 'other-pass');
+    await File(controller.vaultPath).writeAsString(reencrypted);
+
+    expect(await controller.unlockWithBiometric(), isFalse);
+    expect(controller.hasBiometricEnrollment, isFalse);
+    expect(bridge.hasStoredSecret, isFalse);
+    expect(controller.unlockErrorKey, 'biometricInvalidated');
+  });
+
+  test('auto-lock enforces screen off, background grace period, and external flow exemption', () async {
+    controller = await createController();
+    await controller.createVault('master-pass');
+
+    // Screen off locks immediately.
+    bridge.triggerScreenOff();
+    expect(controller.phase, VaultPhase.locked);
+    expect(controller.statusKey, 'autoLockedScreenOff');
+
+    expect(await controller.unlockWithPassword('master-pass'), isTrue);
+
+    // Background grace period: 5 minutes by default.
+    controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+    fakeNow = fakeNow.add(const Duration(minutes: 4));
+    controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(controller.phase, VaultPhase.unlocked);
+
+    controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+    fakeNow = fakeNow.add(const Duration(minutes: 5));
+    controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(controller.phase, VaultPhase.locked);
+    expect(controller.statusKey, 'autoLockedBackground');
+
+    // Immediate background lock (0 minutes), exempted during external file picker flow.
+    expect(await controller.unlockWithPassword('master-pass'), isTrue);
+    await controller.updateBackgroundLockMinutes(0);
+
+    final pickerCompleter = Completer<PickedFileData?>();
+    fileExchange.onPickVaultFile = () => pickerCompleter.future;
+    final pickFuture = controller.pickImportFile();
+    controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(controller.phase, VaultPhase.unlocked);
+    pickerCompleter.complete(null);
+    await pickFuture;
+
+    // Once external flow ends, backgrounding locks immediately.
+    controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(controller.phase, VaultPhase.locked);
+    expect(controller.statusKey, 'autoLockedBackground');
   });
 }

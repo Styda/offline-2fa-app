@@ -1,7 +1,5 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../core/errors.dart';
-import '../core/vault_store.dart';
 import '../l10n/strings.dart';
 import '../platform/platform_bridge.dart';
 import '../state/app_controller.dart';
@@ -13,7 +11,7 @@ import 'password_actions.dart';
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
 
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '1.1.0';
   static const String appAuthor = 'Styda';
   static const String appContact = 'nico281@foxmail.com';
   static const String projectUrl = 'https://github.com/Styda/offline-2fa-app';
@@ -287,6 +285,14 @@ class SettingsPage extends StatelessWidget {
     if (file == null || !context.mounted) {
       return;
     }
+    if (!file.name.toLowerCase().endsWith('.2fav')) {
+      await showMessageDialog(
+        context,
+        title: t['importVault'],
+        message: t['errorVaultExtension'],
+      );
+      return;
+    }
     final confirmed = await showConfirmDialog(
       context,
       title: t['importVault'],
@@ -297,24 +303,11 @@ class SettingsPage extends StatelessWidget {
     if (!confirmed || !context.mounted) {
       return;
     }
-    late final VaultSnapshot snapshot;
-    try {
-      snapshot = controller.parseSnapshotFromBytes(file);
-    } on VaultFormatException {
-      if (context.mounted) {
-        await showMessageDialog(
-          context,
-          title: t['importVault'],
-          message: t['errorVaultFormat'],
-        );
-      }
-      return;
-    }
+    var status = await controller.importBackup(file);
     if (!context.mounted) {
       return;
     }
-    var sourcePassword = '';
-    if (snapshot.envelope.requiresPassword) {
+    if (status == VaultImportStatus.passwordRequired) {
       final password = await showPasswordDialog(
         context,
         title: t['importVault'],
@@ -327,9 +320,15 @@ class SettingsPage extends StatelessWidget {
       if (password == null || !context.mounted) {
         return;
       }
-      sourcePassword = password;
+      status = await controller.importBackup(file, sourcePassword: password);
     }
-    await controller.applyImportedSnapshot(file, snapshot, sourcePassword);
+    if (status == VaultImportStatus.invalidFormat && context.mounted) {
+      await showMessageDialog(
+        context,
+        title: t['importVault'],
+        message: t['errorVaultFormat'],
+      );
+    }
   }
 
   Future<void> _clearVault(BuildContext context, AppController controller) async {

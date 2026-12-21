@@ -6,13 +6,17 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
 import 'argon2_native.dart';
-import 'base32.dart';
 import 'errors.dart';
 import 'models.dart';
-import 'vault_protection.dart';
 
 class VaultCrypto {
   static const int maximumEncryptedDocumentBytes = 16 * 1024 * 1024;
+  static const String passwordProtectionMode = 'password';
+  static const String quickUnlockProtectionMode = 'quick-unlock-v1';
+
+  static String protectionModeFor(bool requiresPassword) {
+    return requiresPassword ? passwordProtectionMode : quickUnlockProtectionMode;
+  }
 
   static const int _currentVersion = 1;
   static const int _saltLength = 16;
@@ -53,10 +57,10 @@ class VaultCrypto {
 
     final salt = _randomBytes(_saltLength);
     final nonce = _randomBytes(_nonceLength);
-    final requiresPassword = VaultProtection.requiresPassword(password);
+    final requiresPassword = password.isNotEmpty;
     final envelope = VaultEnvelope(
       requiresPassword: requiresPassword,
-      protectionMode: VaultProtection.protectionModeFor(requiresPassword),
+      protectionMode: protectionModeFor(requiresPassword),
       nonce: base64Encode(nonce),
     );
     Uint8List? key;
@@ -180,8 +184,7 @@ class VaultCrypto {
       throw VaultFormatException();
     }
 
-    final expectedProtectionMode =
-        VaultProtection.protectionModeFor(envelope.requiresPassword);
+    final expectedProtectionMode = protectionModeFor(envelope.requiresPassword);
     if (envelope.protectionMode != expectedProtectionMode) {
       throw VaultFormatException();
     }
@@ -281,19 +284,7 @@ class VaultCrypto {
     }
 
     for (final entry in payload.entries) {
-      if (entry.id.trim().isEmpty ||
-          entry.accountName.trim().isEmpty ||
-          entry.digits < 6 ||
-          entry.digits > 8 ||
-          entry.period <= 0) {
-        throw VaultFormatException();
-      }
-      if (TotpAlgorithm.fromWireValue(entry.algorithm.wireValue) == null) {
-        throw VaultFormatException();
-      }
-      try {
-        Base32.decode(entry.secret);
-      } on FormatException {
+      if (entry.validate(requireId: true) != null) {
         throw VaultFormatException();
       }
     }
@@ -321,7 +312,7 @@ class VaultCrypto {
 
   bool _isQuickUnlockEnvelope(VaultEnvelope envelope) {
     return !envelope.requiresPassword &&
-        envelope.protectionMode == VaultProtection.protectionModeFor(false);
+        envelope.protectionMode == quickUnlockProtectionMode;
   }
 
   Uint8List _createKeyMaterial(
@@ -337,7 +328,7 @@ class VaultCrypto {
   }
 
   Uint8List _getPasswordBytes(String password) {
-    if (VaultProtection.isQuickUnlock(password)) {
+    if (password.isEmpty) {
       return Uint8List.fromList([0]);
     }
     final passwordUtf8 = utf8.encode(password);

@@ -24,12 +24,3 @@ class VaultPasswordRequiredException implements Exception {
   @override
   String toString() => message;
 }
-
-class EntryValidationException implements Exception {
-  EntryValidationException(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
-}

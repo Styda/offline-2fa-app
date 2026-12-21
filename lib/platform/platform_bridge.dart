@@ -14,8 +14,34 @@ class BiometricUnlockResult {
   final Uint8List? secret;
 }
 
-class PlatformBridge {
-  PlatformBridge() {
+abstract class PlatformBridge {
+  void Function()? get onScreenOff;
+  set onScreenOff(void Function()? handler);
+
+  Future<BiometricAvailability> biometricAvailability();
+
+  Future<bool> biometricHasEnrollment();
+
+  Future<bool> biometricEnable(
+    Uint8List secret, {
+    required String title,
+    required String cancel,
+  });
+
+  Future<BiometricUnlockResult> biometricUnlock({
+    required String title,
+    required String cancel,
+  });
+
+  Future<void> biometricDisable();
+
+  Future<void> copySensitive(String text);
+
+  Future<bool> clearClipboardIfMatches(String text);
+}
+
+class MethodChannelPlatformBridge implements PlatformBridge {
+  MethodChannelPlatformBridge() {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'screenOff') {
         onScreenOff?.call();
@@ -27,8 +53,10 @@ class PlatformBridge {
   static const MethodChannel _channel =
       MethodChannel('io.github.styda.authenticator/platform');
 
+  @override
   void Function()? onScreenOff;
 
+  @override
   Future<BiometricAvailability> biometricAvailability() async {
     try {
       final value = await _channel.invokeMethod<String>('biometricAvailability');
@@ -49,6 +77,7 @@ class PlatformBridge {
     }
   }
 
+  @override
   Future<bool> biometricHasEnrollment() async {
     try {
       return await _channel.invokeMethod<bool>('biometricHasEnrollment') ?? false;
@@ -57,6 +86,7 @@ class PlatformBridge {
     }
   }
 
+  @override
   Future<bool> biometricEnable(
     Uint8List secret, {
     required String title,
@@ -74,6 +104,7 @@ class PlatformBridge {
     }
   }
 
+  @override
   Future<BiometricUnlockResult> biometricUnlock({
     required String title,
     required String cancel,
@@ -110,6 +141,7 @@ class PlatformBridge {
     }
   }
 
+  @override
   Future<void> biometricDisable() async {
     try {
       await _channel.invokeMethod<bool>('biometricDisable');
@@ -118,6 +150,7 @@ class PlatformBridge {
     }
   }
 
+  @override
   Future<void> copySensitive(String text) async {
     try {
       await _channel.invokeMethod<bool>('copySensitive', {'text': text});
@@ -126,6 +159,7 @@ class PlatformBridge {
     }
   }
 
+  @override
   Future<bool> clearClipboardIfMatches(String text) async {
     try {
       return await _channel.invokeMethod<bool>(

@@ -65,8 +65,9 @@ flutter test
 - `test/vault_crypto_test.dart` — Windows 夹具解密、往返加解密、自定义 Argon2 参数、信封校验与篡改检测。
 - `test/interop_fixture_test.dart` — Windows `.NET` 端成功解密的安卓生成夹具。
 - `test/vault_store_backup_test.dart` — 原子化存储、备份导入导出、恢复副本。
-- `test/entry_rules_test.dart` — 条目校验与去重规则。
-- `test/controller_test.dart` — 应用生命周期：创建、解锁、条目变更、导入导出、修改主密码、quick-unlock 升级、重置、主题持久化、生物识别状态等。
+- `test/vault_payload_test.dart` — 条目校验、归一化、去重与不可变列表变更规则。
+- `test/session_lock_test.dart` — 前台空闲、后台宽限、外部流程豁免与熄屏自动锁定规则。
+- `test/controller_test.dart` — 应用生命周期：创建、解锁、条目变更、导入导出、修改主密码、quick-unlock 升级、重置、主题持久化、生物识别解锁与自动锁定集成等。
 - `test/widget_test.dart` — 密钥库卡片列表、添加菜单、导出页、设置页、自动弹出生物识别、剪贴板静默清理、主题模式切换。
 
 重新生成安卓侧夹具：
@@ -179,8 +180,9 @@ Test suites:
 - `test/vault_crypto_test.dart` — Windows fixture decryption, round trips, custom Argon2 parameters, envelope validation, tamper detection.
 - `test/interop_fixture_test.dart` — Android-generated fixtures that Windows `.NET` decrypted.
 - `test/vault_store_backup_test.dart` — atomic storage, backup export/import, recovery copies.
-- `test/entry_rules_test.dart` — entry validation and duplicate rules.
-- `test/controller_test.dart` — app lifecycle: create, unlock, mutations, import/export, password change, quick-unlock upgrade, reset, theme persistence, biometric state, etc.
+- `test/vault_payload_test.dart` — entry validation, normalization, duplicate detection, and immutable list mutations.
+- `test/session_lock_test.dart` — foreground idle, background grace period, external flow exemption, and screen-off auto-lock rules.
+- `test/controller_test.dart` — app lifecycle: create, unlock, mutations, import/export, password change, quick-unlock upgrade, reset, theme persistence, biometric unlock, and auto-lock integration.
 - `test/widget_test.dart` — vault card list, add menu, export page, settings page, automatic biometric prompt, silent clipboard clear, theme mode switching.
 
 Regenerate the Android side of the fixtures with:

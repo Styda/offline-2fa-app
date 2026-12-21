@@ -1,4 +1,3 @@
-import 'base32.dart';
 import 'models.dart';
 
 class OtpAuthParser {
@@ -27,36 +26,24 @@ class OtpAuthParser {
     }
     final label = _decode(rawPath);
     final query = _parseQuery(parsed.query);
-    final secret = _requiredValue(query, 'secret');
-    var issuer = _queryValue(query, 'issuer') ?? '';
+    final secret = _requiredValue(query, 'secret').trim();
+    var issuer = (_queryValue(query, 'issuer') ?? '').trim();
     final digits = _parseInt(_queryValue(query, 'digits'), 6);
     final period = _parseInt(_queryValue(query, 'period'), 30);
     final algorithm = _parseAlgorithm(_queryValue(query, 'algorithm'));
-    var accountName = label;
+    var accountName = label.trim();
 
     if (label.contains(':')) {
       final separator = label.indexOf(':');
       final left = label.substring(0, separator).trim();
       final right = label.substring(separator + 1).trim();
-      if (issuer.trim().isEmpty) {
+      if (issuer.isEmpty) {
         issuer = left;
       }
       accountName = right;
     }
 
-    Base32.decode(secret);
-
-    if (accountName.trim().isEmpty) {
-      throw const FormatException('Account label is missing');
-    }
-    if (digits < 6 || digits > 8) {
-      throw FormatException('Digits out of range: $digits');
-    }
-    if (period <= 0) {
-      throw FormatException('Period out of range: $period');
-    }
-
-    return TotpEntry(
+    final entry = TotpEntry(
       issuer: issuer,
       accountName: accountName,
       secret: secret,
@@ -64,6 +51,11 @@ class OtpAuthParser {
       period: period,
       algorithm: algorithm,
     );
+    final issue = entry.validate();
+    if (issue != null) {
+      throw FormatException('Invalid otpauth entry: ${issue.name}');
+    }
+    return entry;
   }
 
   static Map<String, String> _parseQuery(String query) {
