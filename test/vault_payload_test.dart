@@ -159,7 +159,7 @@ void main() {
     });
   });
 
-  group('VaultPayload.editEntryLabel / deleteEntry / moveEntry / clearEntries', () {
+  group('VaultPayload.editEntryLabel / deleteEntry / reorderSubset / clearEntries', () {
     final first = TotpEntry(
       id: 'first',
       issuer: 'GitHub',
@@ -173,6 +173,18 @@ void main() {
       id: 'second',
       issuer: 'Example',
       accountName: 'bob',
+      secret: 'JBSWY3DPEHPK3PXP',
+    );
+    final third = TotpEntry(
+      id: 'third',
+      issuer: 'Cloud',
+      accountName: 'carol',
+      secret: 'JBSWY3DPEHPK3PXP',
+    );
+    final fourth = TotpEntry(
+      id: 'fourth',
+      issuer: 'Mail',
+      accountName: 'dave',
       secret: 'JBSWY3DPEHPK3PXP',
     );
     final base = VaultPayload(entries: [first, second]);
@@ -217,15 +229,25 @@ void main() {
       );
     });
 
-    test('moves, deletes, and clears entries immutably', () {
-      final moved = base.moveEntry('second', -1);
-      expect(moved, isNotNull);
-      expect(moved!.entries.map((e) => e.id).toList(), ['second', 'first']);
-      expect(base.moveEntry('second', 1), isNull);
-      expect(base.moveEntry('second', 0), isNull);
-      expect(base.moveEntry('missing', -1), isNull);
+    test('reorders, deletes, and clears entries immutably', () {
+      final reordered = base.reorderSubset(['second', 'first']);
+      expect(reordered, isNotNull);
+      expect(reordered!.entries.map((e) => e.id).toList(), ['second', 'first']);
+      expect(base.reorderSubset(['first', 'second']), isNull);
+      expect(base.reorderSubset(['first']), isNull);
+      expect(base.reorderSubset(['first', 'first']), isNull);
+      expect(base.reorderSubset(['first', 'missing']), isNull);
 
-      final deleted = moved.deleteEntry('second');
+      // Subset reorder preserves the exact slots of entries outside the subset.
+      final four = VaultPayload(entries: [first, second, third, fourth]);
+      final subsetMoved = four.reorderSubset(['fourth', 'first', 'third']);
+      expect(subsetMoved, isNotNull);
+      expect(
+        subsetMoved!.entries.map((e) => e.id).toList(),
+        ['fourth', 'second', 'first', 'third'],
+      );
+
+      final deleted = reordered.deleteEntry('second');
       expect(deleted, isA<EntryDeleted>());
       final afterDelete = deleted as EntryDeleted;
       expect(afterDelete.removed.id, 'second');

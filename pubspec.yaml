@@ -1,7 +1,7 @@
 name: offline_2fa_app
 description: "Offline TOTP authenticator for Android, compatible with the Windows app's .2fav vault format."
 publish_to: 'none'
-version: 1.1.0+2
+version: 1.2.0+3
 
 environment:
   sdk: ^3.14.3

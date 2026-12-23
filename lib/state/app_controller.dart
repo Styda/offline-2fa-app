@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/widgets.dart';
@@ -11,6 +10,7 @@ import '../core/errors.dart';
 import '../core/models.dart';
 import '../core/session_lock.dart';
 import '../core/vault_crypto.dart';
+import '../core/vault_session.dart';
 import '../core/vault_store.dart';
 import '../l10n/strings.dart';
 import '../platform/file_exchange.dart';
@@ -18,7 +18,7 @@ import '../platform/platform_bridge.dart';
 import '../platform/qr_image_decoder.dart';
 import 'app_settings.dart';
 
-enum VaultPhase { loading, noVault, locked, unlocked }
+export '../core/vault_session.dart' show VaultPhase;
 
 enum EntryAddOutcome { added, duplicate, invalid, failed }
 
@@ -48,7 +48,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         _settingsStore = settingsStore ?? SettingsStore(),
         _supportDirectoryProvider =
             supportDirectoryProvider ?? getApplicationSupportDirectory,
-        _sessionLock = SessionLock(
+        _session = VaultSession(
           foregroundIdleTimeout: foregroundIdleTimeout,
           clock: clock,
         ) {
@@ -65,16 +65,11 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   final VaultCrypto _vaultCrypto;
   final SettingsStore _settingsStore;
   final Future<Directory> Function() _supportDirectoryProvider;
-  final SessionLock _sessionLock;
+  final VaultSession _session;
 
   AppSettings _settings = AppSettings();
-  VaultPhase _phase = VaultPhase.loading;
-  String _vaultPath = '';
-  String _recoveryDirectory = '';
-  VaultPayload _payload = VaultPayload();
-  bool _busy = false;
+  int _busyCount = 0;
   String? _unlockErrorKey;
-  bool _quickUnlockVault = false;
   BiometricAvailability _biometricAvailability =
       BiometricAvailability.notSupported;
   bool _hasBiometricEnrollment = false;
@@ -83,48 +78,89 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   List<Object?> _statusArgs = const <Object?>[];
   int _statusSerial = 0;
 
-  String _saveSecret = '';
-  VaultStore? _vaultStore;
-  VaultEnvelope? _envelope;
   Timer? _foregroundTimer;
   Timer? _clipboardTimer;
   bool _initialized = false;
   bool _disposed = false;
 
   AppSettings get settings => _settings;
-  VaultPhase get phase => _phase;
-  String get vaultPath => _vaultPath;
-  String get recoveryDirectory => _recoveryDirectory;
-  List<TotpEntry> get entries => _payload.entries;
-  bool get busy => _busy;
+  VaultPhase get phase => _session.phase;
+  String get vaultPath => _session.vaultPath;
+  String get recoveryDirectory => _session.recoveryDirectory;
+  List<TotpEntry> get pinnedEntries {
+    final rawEntries = _session.rawEntries;
+    if (rawEntries.isEmpty || _settings.pinnedEntryIds.isEmpty) {
+      return const <TotpEntry>[];
+    }
+    final byId = <String, TotpEntry>{
+      for (final entry in rawEntries) entry.id: entry,
+    };
+    return List<TotpEntry>.unmodifiable(<TotpEntry>[
+      for (final id in _settings.pinnedEntryIds) ?byId[id],
+    ]);
+  }
+
+  List<TotpEntry> get unpinnedEntries {
+    final rawEntries = _session.rawEntries;
+    if (rawEntries.isEmpty) {
+      return const <TotpEntry>[];
+    }
+    if (_settings.pinnedEntryIds.isEmpty) {
+      return rawEntries;
+    }
+    final pinnedSet = _settings.pinnedEntryIds.toSet();
+    return List<TotpEntry>.unmodifiable(<TotpEntry>[
+      for (final entry in rawEntries)
+        if (!pinnedSet.contains(entry.id)) entry,
+    ]);
+  }
+
+  List<TotpEntry> get entries {
+    if (_settings.pinnedEntryIds.isEmpty) {
+      return _session.rawEntries;
+    }
+    return List<TotpEntry>.unmodifiable(<TotpEntry>[
+      ...pinnedEntries,
+      ...unpinnedEntries,
+    ]);
+  }
+
+  bool isEntryPinned(String id) {
+    if (!_settings.pinnedEntryIds.contains(id)) {
+      return false;
+    }
+    return _session.rawEntries.any((entry) => entry.id == id);
+  }
+
+  bool get busy => _busyCount > 0;
   String? get unlockErrorKey => _unlockErrorKey;
-  bool get quickUnlockVault => _quickUnlockVault;
+  bool get quickUnlockVault => _session.quickUnlockVault;
   BiometricAvailability get biometricAvailability => _biometricAvailability;
   bool get hasBiometricEnrollment => _hasBiometricEnrollment;
 
   bool get initialized => _initialized;
-  bool get isUnlocked => _phase == VaultPhase.unlocked;
-  bool get requiresPassword => _saveSecret.isNotEmpty;
+  bool get isUnlocked => _session.isUnlocked;
+  bool get requiresPassword => _session.requiresPassword;
   String? get statusKey => _statusKey;
   List<Object?> get statusArgs => _statusArgs;
   int get statusSerial => _statusSerial;
-  VaultEnvelope? get envelope => _envelope;
+  VaultEnvelope? get envelope => _session.envelope;
 
   bool get shouldPromptBiometric =>
-      _phase == VaultPhase.unlocked &&
-      !_quickUnlockVault &&
+      _session.isUnlocked &&
+      !_session.quickUnlockVault &&
       _biometricAvailability == BiometricAvailability.available &&
       !_hasBiometricEnrollment &&
       !_settings.biometricPrompted;
 
   bool get canUseBiometricUnlock =>
-      _phase == VaultPhase.unlocked &&
-      !_quickUnlockVault &&
+      _session.isUnlocked &&
+      !_session.quickUnlockVault &&
       _biometricAvailability == BiometricAvailability.available &&
       requiresPassword;
 
   bool get biometricUnlockReady =>
-      _phase == VaultPhase.locked &&
+      _session.phase == VaultPhase.locked &&
       _hasBiometricEnrollment &&
       _biometricAvailability == BiometricAvailability.available;
 
@@ -152,16 +188,23 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
     final supportDir = await _supportDirectoryProvider();
     final base = supportDir.path;
-    _vaultPath = '$base${Platform.pathSeparator}vault.2fav';
-    _recoveryDirectory = '$base${Platform.pathSeparator}recovery';
-    _vaultStore = VaultStore(
-      vaultPath: _vaultPath,
-      recoveryDirectory: _recoveryDirectory,
+    final store = VaultStore(
+      vaultPath: '$base${Platform.pathSeparator}vault.2fav',
+      recoveryDirectory: '$base${Platform.pathSeparator}recovery',
       vaultCrypto: _vaultCrypto,
     );
 
     await _refreshBiometricState();
-    await _loadInitialState();
+    switch (await _session.open(store)) {
+      case SessionOpenOutcome.quickUnlocked:
+        _onSessionUnlocked(refreshBiometric: false);
+      case SessionOpenOutcome.corrupt:
+        _unlockErrorKey = 'errorVaultFormat';
+      case SessionOpenOutcome.missing:
+      case SessionOpenOutcome.locked:
+      case SessionOpenOutcome.ioError:
+        break;
+    }
     _safeNotify();
   }
 
@@ -170,153 +213,66 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _hasBiometricEnrollment = await _bridge.biometricHasEnrollment();
   }
 
-  Future<void> _loadInitialState() async {
-    switch (await _vaultStore!.openInitial()) {
-      case VaultOpenMissing():
-        _phase = VaultPhase.noVault;
-        _payload = VaultPayload();
-        _envelope = null;
-      case VaultOpenLocked(:final envelope):
-        _phase = VaultPhase.locked;
-        _payload = VaultPayload();
-        _envelope = envelope;
-        _saveSecret = '';
-      case VaultOpenQuickUnlocked(:final payload, :final envelope):
-        _applyUnlocked(
-          payload,
-          secret: '',
-          quickUnlock: true,
-          envelope: envelope,
-          announceUnlock: false,
-        );
-      case VaultOpenCorrupt():
-        _phase = VaultPhase.locked;
-        _payload = VaultPayload();
-        _envelope = null;
-        _unlockErrorKey = 'errorVaultFormat';
-      case VaultOpenIoError():
-        _phase = VaultPhase.locked;
-        _payload = VaultPayload();
-        _envelope = null;
-    }
-  }
-
   Future<void> createVault(String password) async {
     if (password.trim().isEmpty) {
       throw VaultPasswordRequiredException();
     }
-    _setBusy(true);
-    try {
-      final store = _vaultStore!;
-      final payload = VaultPayload();
-      switch (await store.save(payload, password)) {
-        case VaultSaved(:final envelope):
-          _applyUnlocked(
-            payload,
-            secret: password,
-            quickUnlock: false,
-            envelope: envelope,
-            announceUnlock: false,
-          );
-        case VaultSavePasswordRequired():
-          throw VaultPasswordRequiredException();
-        case VaultSaveInvalidPayload():
-          throw VaultFormatException();
-        case VaultSaveIoError():
-          throw FileSystemException('Unable to save vault', _vaultPath);
-      }
-    } finally {
-      _setBusy(false);
-    }
+    await _runBusy(() async {
+      await _session.createVault(password);
+      await _clearPinnedEntries();
+      _onSessionUnlocked(refreshBiometric: false);
+    });
   }
 
   Future<bool> unlockWithPassword(String password) async {
-    final store = _vaultStore;
-    if (store == null || _phase != VaultPhase.locked) {
+    if (_session.phase != VaultPhase.locked) {
       return false;
     }
-    _setBusy(true);
     _unlockErrorKey = null;
-    try {
-      switch (await store.unlock(password)) {
-        case VaultUnlocked(:final payload, :final envelope, :final isQuickUnlock):
-          _applyUnlocked(
-            payload,
-            secret: isQuickUnlock ? '' : password,
-            quickUnlock: isQuickUnlock,
-            envelope: envelope,
-            announceUnlock: true,
-          );
+    return _runBusy(() async {
+      switch (await _session.unlock(password)) {
+        case SessionUnlockOutcome.unlocked:
+          _onSessionUnlocked(refreshBiometric: true);
           return true;
-        case VaultUnlockWrongPassword():
-        case VaultUnlockIoError():
+        case SessionUnlockOutcome.wrongPassword:
+        case SessionUnlockOutcome.ioError:
           _unlockErrorKey = 'errorUnlockFailed';
           return false;
-        case VaultUnlockCorrupt():
+        case SessionUnlockOutcome.corrupt:
           _unlockErrorKey = 'errorVaultFormat';
           return false;
-        case VaultUnlockMissing():
-          _phase = VaultPhase.noVault;
-          _payload = VaultPayload();
-          _envelope = null;
+        case SessionUnlockOutcome.missing:
+        case SessionUnlockOutcome.notLocked:
           return false;
       }
-    } finally {
-      _setBusy(false);
-    }
+    });
   }
 
-  void _applyUnlocked(
-    VaultPayload payload, {
-    required String secret,
-    required bool quickUnlock,
-    VaultEnvelope? envelope,
-    required bool announceUnlock,
-  }) {
-    _payload = payload;
-    _saveSecret = secret;
-    _quickUnlockVault = quickUnlock;
-    _envelope = envelope;
-    _phase = VaultPhase.unlocked;
+  void _onSessionUnlocked({required bool refreshBiometric}) {
     _unlockErrorKey = null;
-    _sessionLock.markUnlocked();
     _startForegroundTimer();
-    if (announceUnlock) {
+    if (refreshBiometric) {
       unawaited(_refreshBiometricState().then((_) => _safeNotify()));
     }
     _safeNotify();
   }
 
   Future<void> lock({String? statusKey}) async {
-    if (_phase != VaultPhase.unlocked) {
+    if (!_session.lock()) {
       return;
     }
-    _clearSession();
-    _phase = _vaultStore?.exists == true ? VaultPhase.locked : VaultPhase.noVault;
-    if (statusKey != null) {
-      _setStatus(statusKey);
-    } else {
-      _setStatus('lockedStatus');
-    }
+    _stopForegroundTimer();
+    _setStatus(statusKey ?? 'lockedStatus');
     _safeNotify();
   }
 
-  void _clearSession() {
-    _payload = VaultPayload();
-    _saveSecret = '';
-    _sessionLock.markLocked();
-    _foregroundTimer?.cancel();
-    _foregroundTimer = null;
-  }
-
   Future<void> resetVault() async {
-    _clearSession();
-    await _vaultStore?.delete();
+    _stopForegroundTimer();
+    await _session.resetVault();
+    await _clearPinnedEntries();
     await _bridge.biometricDisable();
     _hasBiometricEnrollment = false;
-    _envelope = null;
     _unlockErrorKey = null;
-    _phase = VaultPhase.noVault;
     _safeNotify();
   }
 
@@ -324,47 +280,41 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     if (newPassword.trim().isEmpty) {
       throw VaultPasswordRequiredException();
     }
-    if (_phase != VaultPhase.unlocked) {
+    if (!_session.isUnlocked) {
       throw StateError('Vault is locked');
     }
-    _setBusy(true);
-    try {
-      final store = _vaultStore!;
-      switch (await store.save(_payload, newPassword)) {
-        case VaultSaved(:final envelope):
-          final hadEnrollment = _hasBiometricEnrollment;
-          _saveSecret = newPassword;
-          _quickUnlockVault = false;
-          _envelope = envelope;
-          await _bridge.biometricDisable();
-          _hasBiometricEnrollment = false;
-          _setStatus(
-            hadEnrollment ? 'biometricDisabledByChange' : 'masterPasswordUpdated',
-          );
-        case VaultSavePasswordRequired():
-          throw VaultPasswordRequiredException();
-        case VaultSaveInvalidPayload():
-          throw VaultFormatException();
-        case VaultSaveIoError():
-          throw FileSystemException('Unable to save vault', _vaultPath);
-      }
-    } finally {
-      _setBusy(false);
-    }
+    await _runBusy(() async {
+      await _session.changeMasterPassword(newPassword);
+      final hadEnrollment = _hasBiometricEnrollment;
+      await _bridge.biometricDisable();
+      _hasBiometricEnrollment = false;
+      _setStatus(
+        hadEnrollment ? 'biometricDisabledByChange' : 'masterPasswordUpdated',
+      );
+    });
   }
 
   Future<bool> enableBiometricUnlock() async {
     if (!canUseBiometricUnlock) {
       return false;
     }
+    final secretBytes = _session.copySecretUtf8();
+    if (secretBytes == null) {
+      return false;
+    }
     final t = text;
-    final enabled = await _runExternalFlow(
-      () => _bridge.biometricEnable(
-        Uint8List.fromList(utf8.encode(_saveSecret)),
-        title: t['biometricPromptTitle'],
-        cancel: t['cancel'],
-      ),
-    );
+    final bool enabled;
+    try {
+      enabled = await _session.runExternalFlow(
+        () => _bridge.biometricEnable(
+          secretBytes,
+          title: t['biometricPromptTitle'],
+          cancel: t['cancel'],
+        ),
+      );
+    } finally {
+      secretBytes.fillRange(0, secretBytes.length, 0);
+    }
     if (enabled) {
       _hasBiometricEnrollment = true;
       _setStatus('biometricEnabledStatus');
@@ -384,81 +334,68 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<bool> unlockWithBiometric() async {
-    if (_phase != VaultPhase.locked) {
+    if (_session.phase != VaultPhase.locked) {
       return false;
     }
     final t = text;
-    _setBusy(true);
     _unlockErrorKey = null;
-    try {
-      final result = await _runExternalFlow(
-        () => _bridge.biometricUnlock(
-          title: t['biometricPromptTitle'],
-          cancel: t['cancel'],
-        ),
-      );
-      switch (result.status) {
-        case BiometricUnlockStatus.success:
-          final secret = result.secret!;
-          try {
-            final password = utf8.decode(secret);
-            switch (await _vaultStore!.unlock(password)) {
-              case VaultUnlocked(
-                  :final payload,
-                  :final envelope,
-                  :final isQuickUnlock,
-                ):
-                _applyUnlocked(
-                  payload,
-                  secret: isQuickUnlock ? '' : password,
-                  quickUnlock: isQuickUnlock,
-                  envelope: envelope,
-                  announceUnlock: true,
-                );
-                return true;
-              case VaultUnlockWrongPassword():
-                await _invalidateEnrollment();
-                _unlockErrorKey = 'biometricInvalidated';
-                return false;
-              case VaultUnlockCorrupt():
-                _unlockErrorKey = 'errorVaultFormat';
-                return false;
-              case VaultUnlockMissing():
-                _phase = VaultPhase.noVault;
-                _payload = VaultPayload();
-                _envelope = null;
-                return false;
-              case VaultUnlockIoError():
-                _unlockErrorKey = 'biometricFailed';
-                return false;
+    return _runBusy(() async {
+      try {
+        final result = await _session.runExternalFlow(
+          () => _bridge.biometricUnlock(
+            title: t['biometricPromptTitle'],
+            cancel: t['cancel'],
+          ),
+        );
+        switch (result.status) {
+          case BiometricUnlockStatus.success:
+            final secret = result.secret!;
+            try {
+              final password = utf8.decode(secret);
+              switch (await _session.unlock(password)) {
+                case SessionUnlockOutcome.unlocked:
+                  _onSessionUnlocked(refreshBiometric: true);
+                  return true;
+                case SessionUnlockOutcome.wrongPassword:
+                  await _invalidateEnrollment();
+                  _unlockErrorKey = 'biometricInvalidated';
+                  return false;
+                case SessionUnlockOutcome.corrupt:
+                  _unlockErrorKey = 'errorVaultFormat';
+                  return false;
+                case SessionUnlockOutcome.missing:
+                  return false;
+                case SessionUnlockOutcome.ioError:
+                case SessionUnlockOutcome.notLocked:
+                  _unlockErrorKey = 'biometricFailed';
+                  return false;
+              }
+            } on FormatException {
+              await _invalidateEnrollment();
+              _unlockErrorKey = 'biometricInvalidated';
+              return false;
+            } finally {
+              secret.fillRange(0, secret.length, 0);
             }
-          } on FormatException {
+          case BiometricUnlockStatus.cancelled:
+            return false;
+          case BiometricUnlockStatus.invalidated:
             await _invalidateEnrollment();
             _unlockErrorKey = 'biometricInvalidated';
             return false;
-          } finally {
-            secret.fillRange(0, secret.length, 0);
-          }
-        case BiometricUnlockStatus.cancelled:
-          return false;
-        case BiometricUnlockStatus.invalidated:
-          await _invalidateEnrollment();
-          _unlockErrorKey = 'biometricInvalidated';
-          return false;
-        case BiometricUnlockStatus.unavailable:
-          await _invalidateEnrollment();
-          _unlockErrorKey = 'biometricUnavailable';
-          return false;
-        case BiometricUnlockStatus.failed:
-          _unlockErrorKey = 'biometricFailed';
-          return false;
+          case BiometricUnlockStatus.unavailable:
+            await _invalidateEnrollment();
+            _unlockErrorKey = 'biometricUnavailable';
+            return false;
+          case BiometricUnlockStatus.failed:
+            _unlockErrorKey = 'biometricFailed';
+            return false;
+        }
+      } catch (_) {
+        _unlockErrorKey = 'biometricFailed';
+        return false;
       }
-    } catch (_) {
-      _unlockErrorKey = 'biometricFailed';
-      return false;
-    } finally {
-      _setBusy(false);
-    }
+    });
   }
 
   Future<void> _invalidateEnrollment() async {
@@ -498,33 +435,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _safeNotify();
   }
 
-  Future<bool> _commitPayload(VaultPayload next) async {
-    if (_phase != VaultPhase.unlocked) {
-      return false;
-    }
-    _setBusy(true);
-    try {
-      switch (await _vaultStore!.save(
-        next,
-        _saveSecret,
-        allowExistingQuickUnlock: _quickUnlockVault,
-      )) {
-        case VaultSaved(:final envelope):
-          _payload = next;
-          _envelope = envelope;
-          _sessionLock.registerUserActivity();
-          return true;
-        case VaultSavePasswordRequired():
-        case VaultSaveInvalidPayload():
-        case VaultSaveIoError():
-          _setStatus('saveFailed');
-          return false;
-      }
-    } finally {
-      _setBusy(false);
-    }
-  }
-
   String _validationStatusKey(EntryValidationIssue issue) {
     return switch (issue) {
       EntryValidationIssue.accountNameRequired => 'accountRequired',
@@ -539,128 +449,236 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     };
   }
 
-  Future<EntryAddOutcome> addEntry(TotpEntry entry) async {
-    switch (_payload.addEntry(entry)) {
-      case EntryAdded(:final payload, entry: final added):
-        final saved = await _commitPayload(payload);
-        if (!saved) {
-          return EntryAddOutcome.failed;
-        }
-        _setStatus('entryAdded', [added.issuer, added.accountName]);
-        _safeNotify();
+  EntryAddOutcome _handleEntryWriteResult(
+    SessionEntryWriteResult result, {
+    required String savedStatusKey,
+    String? invalidStatusKeyOverride,
+  }) {
+    switch (result) {
+      case SessionEntrySaved(:final entry):
+        _setStatus(savedStatusKey, [entry.issuer, entry.accountName]);
         return EntryAddOutcome.added;
-      case EntryAddDuplicate():
+      case SessionEntryDuplicate():
         _setStatus('duplicateEntry');
-        _safeNotify();
         return EntryAddOutcome.duplicate;
-      case EntryAddInvalid(:final issue):
-        _setStatus(_validationStatusKey(issue));
-        _safeNotify();
+      case SessionEntryInvalid(:final issue):
+        _setStatus(invalidStatusKeyOverride ?? _validationStatusKey(issue));
         return EntryAddOutcome.invalid;
+      case SessionEntryNotFound():
+        return EntryAddOutcome.failed;
+      case SessionEntrySaveFailed():
+        _setStatus('saveFailed');
+        return EntryAddOutcome.failed;
     }
+  }
+
+  Future<EntryAddOutcome> addEntry(TotpEntry entry) {
+    return _runBusy(() async {
+      final result = await _session.addEntry(entry);
+      return _handleEntryWriteResult(result, savedStatusKey: 'entryAdded');
+    });
   }
 
   Future<EntryAddOutcome> editEntryLabel(
     String id, {
     required String issuer,
     required String accountName,
-  }) async {
-    switch (_payload.editEntryLabel(
-      id,
-      issuer: issuer,
-      accountName: accountName,
-    )) {
-      case EntryEdited(:final payload, entry: final updated):
-        final saved = await _commitPayload(payload);
-        if (!saved) {
-          return EntryAddOutcome.failed;
-        }
-        _setStatus('entryUpdated', [updated.issuer, updated.accountName]);
-        _safeNotify();
-        return EntryAddOutcome.added;
-      case EntryEditNotFound():
-        return EntryAddOutcome.failed;
-      case EntryEditDuplicate():
-        _setStatus('duplicateEntry');
-        _safeNotify();
-        return EntryAddOutcome.duplicate;
-      case EntryEditInvalid(:final issue):
-        _setStatus(_validationStatusKey(issue));
-        _safeNotify();
-        return EntryAddOutcome.invalid;
-    }
+  }) {
+    return _runBusy(() async {
+      final result = await _session.editEntryLabel(
+        id,
+        issuer: issuer,
+        accountName: accountName,
+      );
+      return _handleEntryWriteResult(result, savedStatusKey: 'entryUpdated');
+    });
   }
 
-  Future<bool> deleteEntry(String id) async {
-    switch (_payload.deleteEntry(id)) {
-      case EntryDeleted(:final payload, :final removed):
-        final saved = await _commitPayload(payload);
-        if (saved) {
+  Future<bool> deleteEntry(String id) {
+    return _runBusy(() async {
+      switch (await _session.deleteEntry(id)) {
+        case SessionEntryDeleted(:final removed):
+          await _removePinnedEntry(id);
           _setStatus('entryDeleted', [removed.issuer, removed.accountName]);
-          _safeNotify();
-        }
-        return saved;
-      case EntryDeleteNotFound():
-        return false;
+          return true;
+        case SessionEntryDeleteNotFound():
+          return false;
+        case SessionEntryDeleteSaveFailed():
+          _setStatus('saveFailed');
+          return false;
+      }
+    });
+  }
+
+  Future<bool> togglePinEntry(String id) {
+    return setEntryPinned(id, pinned: !isEntryPinned(id));
+  }
+
+  Future<bool> setEntryPinned(String id, {required bool pinned}) async {
+    if (!_session.isUnlocked || busy) {
+      return false;
+    }
+    if (!_session.rawEntries.any((entry) => entry.id == id)) {
+      return false;
+    }
+    final next = _activePinnedIds();
+    final alreadyPinned = next.contains(id);
+    if (pinned == alreadyPinned) {
+      return false;
+    }
+    if (pinned) {
+      next.insert(0, id);
+    } else {
+      next.remove(id);
+    }
+    return _savePinnedEntryIds(next);
+  }
+
+  Future<bool> reorderPinnedEntry(int oldIndex, int targetIndex) async {
+    if (!_session.isUnlocked || busy) {
+      return false;
+    }
+    final next = _activePinnedIds();
+    if (oldIndex < 0 ||
+        oldIndex >= next.length ||
+        targetIndex < 0 ||
+        targetIndex >= next.length ||
+        oldIndex == targetIndex) {
+      return false;
+    }
+    final moved = next.removeAt(oldIndex);
+    next.insert(targetIndex, moved);
+    return _savePinnedEntryIds(next);
+  }
+
+  Future<bool> reorderUnpinnedEntry(int oldIndex, int targetIndex) async {
+    if (!_session.isUnlocked || busy) {
+      return false;
+    }
+    final unpinned = unpinnedEntries;
+    if (oldIndex < 0 ||
+        oldIndex >= unpinned.length ||
+        targetIndex < 0 ||
+        targetIndex >= unpinned.length ||
+        oldIndex == targetIndex) {
+      return false;
+    }
+    final orderedIds = unpinned.map((entry) => entry.id).toList();
+    final movedId = orderedIds.removeAt(oldIndex);
+    orderedIds.insert(targetIndex, movedId);
+
+    var startedSave = false;
+    try {
+      switch (await _session.reorderSubset(
+        orderedIds,
+        onOptimisticUpdate: () {
+          startedSave = true;
+          _setBusy(true);
+        },
+      )) {
+        case SessionReorderOutcome.reordered:
+          return true;
+        case SessionReorderOutcome.noChange:
+          return false;
+        case SessionReorderOutcome.saveFailed:
+          if (_session.isUnlocked) {
+            _setStatus('saveFailed');
+          }
+          return false;
+      }
+    } finally {
+      if (startedSave) {
+        _setBusy(false);
+      }
     }
   }
 
-  Future<bool> moveEntry(String id, int offset) async {
-    final next = _payload.moveEntry(id, offset);
-    if (next == null) {
-      return false;
-    }
-    final saved = await _commitPayload(next);
-    if (saved) {
-      _setStatus('entryMoved');
-      _safeNotify();
-    }
-    return saved;
+  List<String> _activePinnedIds() {
+    final validIds = <String>{
+      for (final entry in _session.rawEntries) entry.id,
+    };
+    return <String>[
+      for (final id in _settings.pinnedEntryIds)
+        if (validIds.contains(id)) id,
+    ];
   }
 
-  Future<bool> clearAllEntries() async {
-    final next = _payload.clearEntries();
-    if (next == null) {
-      _setStatus('clearVaultNoEntries');
+  Future<bool> _savePinnedEntryIds(List<String> next) async {
+    final previous = List<String>.of(_settings.pinnedEntryIds);
+    _settings.pinnedEntryIds = next;
+    _session.registerUserActivity();
+    _safeNotify();
+    try {
+      await _settingsStore.save(_settings);
+      return true;
+    } catch (_) {
+      _settings.pinnedEntryIds = previous;
+      _setStatus('saveFailed');
       _safeNotify();
       return false;
     }
-    final cleared = await _commitPayload(next);
-    if (cleared) {
-      _setStatus('clearVaultDone');
-      _safeNotify();
+  }
+
+  Future<void> _removePinnedEntry(String id) async {
+    if (!_settings.pinnedEntryIds.contains(id)) {
+      return;
     }
-    return cleared;
+    _settings.pinnedEntryIds =
+        _settings.pinnedEntryIds.where((item) => item != id).toList();
+    try {
+      await _settingsStore.save(_settings);
+    } catch (_) {
+      // Non-fatal: in-memory state is already updated.
+    }
+  }
+
+  Future<void> _clearPinnedEntries() async {
+    if (_settings.pinnedEntryIds.isEmpty) {
+      return;
+    }
+    _settings.pinnedEntryIds = <String>[];
+    try {
+      await _settingsStore.save(_settings);
+    } catch (_) {
+      // Non-fatal: in-memory state is already cleared.
+    }
+  }
+
+  Future<bool> clearAllEntries() {
+    return _runBusy(() async {
+      switch (await _session.clearEntries()) {
+        case SessionClearOutcome.cleared:
+          await _clearPinnedEntries();
+          _setStatus('clearVaultDone');
+          return true;
+        case SessionClearOutcome.empty:
+          _setStatus('clearVaultNoEntries');
+          return false;
+        case SessionClearOutcome.saveFailed:
+          _setStatus('saveFailed');
+          return false;
+      }
+    });
   }
 
   Future<EntryAddOutcome> importOtpAuthUri(
     String uri, {
     String addedStatusKey = 'importedUriEntry',
-  }) async {
-    switch (_payload.importOtpAuthUri(uri)) {
-      case EntryAdded(:final payload, entry: final parsed):
-        final saved = await _commitPayload(payload);
-        if (!saved) {
-          return EntryAddOutcome.failed;
-        }
-        _setStatus(addedStatusKey, [parsed.issuer, parsed.accountName]);
-        _safeNotify();
-        return EntryAddOutcome.added;
-      case EntryAddDuplicate():
-        _setStatus('duplicateEntry');
-        _safeNotify();
-        return EntryAddOutcome.duplicate;
-      case EntryAddInvalid():
-        _setStatus('errorInvalidOtpAuth');
-        _safeNotify();
-        return EntryAddOutcome.invalid;
-    }
+  }) {
+    return _runBusy(() async {
+      final result = await _session.importOtpAuthUri(uri);
+      return _handleEntryWriteResult(
+        result,
+        savedStatusKey: addedStatusKey,
+        invalidStatusKeyOverride: 'errorInvalidOtpAuth',
+      );
+    });
   }
 
   Future<ImportOutcome> importQrImage(PickedFileData file) async {
     String? decoded;
     try {
-      decoded = await _runExternalFlow(
+      decoded = await _session.runExternalFlow(
         () => _qrImageDecoder.decode(file.bytes, existingPath: file.path),
       );
     } catch (_) {
@@ -691,7 +709,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<PickedFileData?> pickImportFile() async {
     try {
-      return await _runExternalFlow(() => _fileExchange.pickVaultFile());
+      return await _session.runExternalFlow(() => _fileExchange.pickVaultFile());
     } catch (_) {
       _setStatus('pickFileFailed');
       _safeNotify();
@@ -701,7 +719,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<PickedFileData?> pickQrImageFile() async {
     try {
-      return await _runExternalFlow(() => _fileExchange.pickImageFile());
+      return await _session.runExternalFlow(() => _fileExchange.pickImageFile());
     } catch (_) {
       _setStatus('pickFileFailed');
       _safeNotify();
@@ -713,46 +731,34 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     PickedFileData file, {
     String? sourcePassword,
   }) async {
-    if (_phase != VaultPhase.unlocked) {
+    if (!_session.isUnlocked) {
       return VaultImportStatus.failed;
     }
-    _setBusy(true);
-    try {
-      switch (await _vaultStore!.importBackup(
+    return _runBusy(() async {
+      switch (await _session.importBackup(
         file.bytes,
-        targetSecret: _saveSecret,
         sourcePassword: sourcePassword,
-        allowExistingQuickUnlockTarget: _quickUnlockVault,
       )) {
-        case VaultImported(
-            :final payload,
-            :final envelope,
-            :final recoveryCopyPath,
-          ):
-          _payload = payload;
-          _envelope = envelope;
+        case SessionImported(:final recoveryCopyPath):
+          await _clearPinnedEntries();
           _setStatus('importVaultDoneWithRecovery', [file.name, recoveryCopyPath]);
           return VaultImportStatus.imported;
-        case VaultImportPasswordRequired():
+        case SessionImportPasswordRequired():
           return VaultImportStatus.passwordRequired;
-        case VaultImportWrongPassword():
+        case SessionImportWrongPassword():
           _setStatus('errorUnlockFailed');
           return VaultImportStatus.wrongPassword;
-        case VaultImportCorruptFormat():
+        case SessionImportInvalidFormat():
           return VaultImportStatus.invalidFormat;
-        case VaultImportTargetPasswordRequired():
-        case VaultImportRecoveryFailed():
-        case VaultImportWriteFailed():
+        case SessionImportFailed():
           _setStatus('importFailed');
           return VaultImportStatus.failed;
       }
-    } finally {
-      _setBusy(false);
-    }
+    });
   }
 
   Future<bool> exportBackup(String backupPassword, String fileName) async {
-    if (_phase != VaultPhase.unlocked) {
+    if (!_session.isUnlocked) {
       return false;
     }
     if (entries.isEmpty) {
@@ -760,38 +766,33 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       _safeNotify();
       return false;
     }
-    _setBusy(true);
-    try {
-      switch (await _vaultStore!.exportBackup(_payload, backupPassword)) {
-        case BackupExported(:final bytes):
-          final saved = await _runExternalFlow(
-            () => _fileExchange.saveFile(
-              fileName: fileName,
-              bytes: bytes,
-            ),
-          );
-          if (saved) {
-            _setStatus('exportVaultDone', [fileName]);
-            _safeNotify();
-            return true;
-          }
-          return false;
-        case BackupExportPasswordRequired():
-          _setStatus('passwordRequired');
-          _safeNotify();
-          return false;
-        case BackupExportInvalidPayload():
-          _setStatus('exportFailed');
-          _safeNotify();
-          return false;
+    return _runBusy(() async {
+      try {
+        switch (await _session.exportBackup(backupPassword)) {
+          case BackupExported(:final bytes):
+            final saved = await _session.runExternalFlow(
+              () => _fileExchange.saveFile(
+                fileName: fileName,
+                bytes: bytes,
+              ),
+            );
+            if (saved) {
+              _setStatus('exportVaultDone', [fileName]);
+              return true;
+            }
+            return false;
+          case BackupExportPasswordRequired():
+            _setStatus('passwordRequired');
+            return false;
+          case BackupExportInvalidPayload():
+            _setStatus('exportFailed');
+            return false;
+        }
+      } catch (_) {
+        _setStatus('exportFailed');
+        return false;
       }
-    } catch (_) {
-      _setStatus('exportFailed');
-      _safeNotify();
-      return false;
-    } finally {
-      _setBusy(false);
-    }
+    });
   }
 
   Future<void> copySensitiveText(
@@ -817,48 +818,46 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<T> _runExternalFlow<T>(Future<T> Function() action) async {
-    _sessionLock.beginExternalFlow();
-    try {
-      return await action();
-    } finally {
-      _sessionLock.endExternalFlow();
-    }
-  }
-
   void registerUserActivity() {
-    _sessionLock.registerUserActivity();
+    _session.registerUserActivity();
   }
 
   void _applyAutoLock(AutoLockReason? reason) {
     if (reason == null) {
       return;
     }
+    _stopForegroundTimer();
     final key = switch (reason) {
       AutoLockReason.foregroundIdle => 'autoLockedTimeout',
       AutoLockReason.backgroundTimeout => 'autoLockedBackground',
       AutoLockReason.screenOff => 'autoLockedScreenOff',
     };
-    unawaited(lock(statusKey: key));
+    _setStatus(key);
+    _safeNotify();
   }
 
   void _startForegroundTimer() {
-    _foregroundTimer?.cancel();
+    _stopForegroundTimer();
     _foregroundTimer = Timer.periodic(
       const Duration(seconds: 15),
-      (_) => _applyAutoLock(_sessionLock.evaluateForegroundIdle()),
+      (_) => _applyAutoLock(_session.evaluateForegroundIdle()),
     );
   }
 
+  void _stopForegroundTimer() {
+    _foregroundTimer?.cancel();
+    _foregroundTimer = null;
+  }
+
   void _handleScreenOff() {
-    _applyAutoLock(_sessionLock.onScreenOff());
+    _applyAutoLock(_session.onScreenOff());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       _applyAutoLock(
-        _sessionLock.onBackgrounded(
+        _session.onBackgrounded(
           backgroundLockMinutes: _settings.backgroundLockMinutes,
         ),
       );
@@ -866,15 +865,28 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (state == AppLifecycleState.resumed) {
       _applyAutoLock(
-        _sessionLock.onResumed(
+        _session.onResumed(
           backgroundLockMinutes: _settings.backgroundLockMinutes,
         ),
       );
     }
   }
 
+  Future<T> _runBusy<T>(Future<T> Function() action) async {
+    _setBusy(true);
+    try {
+      return await action();
+    } finally {
+      _setBusy(false);
+    }
+  }
+
   void _setBusy(bool value) {
-    _busy = value;
+    if (value) {
+      _busyCount++;
+    } else if (_busyCount > 0) {
+      _busyCount--;
+    }
     _safeNotify();
   }
 
@@ -894,7 +906,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
-    _foregroundTimer?.cancel();
+    _stopForegroundTimer();
     _clipboardTimer?.cancel();
     _bridge.onScreenOff = null;
     super.dispose();

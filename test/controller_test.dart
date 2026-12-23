@@ -98,9 +98,12 @@ void main() {
       algorithm: TotpAlgorithm.sha256,
     );
     expect(await controller.addEntry(second), EntryAddOutcome.added);
-    expect(await controller.moveEntry(second.id, -1), isTrue);
+    final statusBeforeReorder = controller.statusSerial;
+    expect(await controller.reorderUnpinnedEntry(1, 0), isTrue);
     expect(controller.entries.first.id, second.id);
-    expect(await controller.moveEntry(second.id, -5), isFalse);
+    expect(controller.statusSerial, statusBeforeReorder);
+    expect(await controller.reorderUnpinnedEntry(0, 5), isFalse);
+    expect(await controller.reorderUnpinnedEntry(0, 0), isFalse);
 
     final targetId = controller.entries.last.id;
     expect(
@@ -394,5 +397,106 @@ void main() {
     controller.didChangeAppLifecycleState(AppLifecycleState.paused);
     expect(controller.phase, VaultPhase.locked);
     expect(controller.statusKey, 'autoLockedBackground');
+  });
+
+  test('pinning and section reordering persist locally without mutating vault format', () async {
+    controller = await createController();
+    await controller.createVault('master-pass');
+
+    final e1 = TotpEntry(
+      id: 'e1',
+      issuer: 'One',
+      accountName: 'a1',
+      secret: 'JBSWY3DPEHPK3PXP',
+    );
+    final e2 = TotpEntry(
+      id: 'e2',
+      issuer: 'Two',
+      accountName: 'a2',
+      secret: 'JBSWY3DPEHPK3PXP',
+    );
+    final e3 = TotpEntry(
+      id: 'e3',
+      issuer: 'Three',
+      accountName: 'a3',
+      secret: 'JBSWY3DPEHPK3PXP',
+    );
+    final e4 = TotpEntry(
+      id: 'e4',
+      issuer: 'Four',
+      accountName: 'a4',
+      secret: 'JBSWY3DPEHPK3PXP',
+    );
+    for (final entry in [e1, e2, e3, e4]) {
+      expect(await controller.addEntry(entry), EntryAddOutcome.added);
+    }
+
+    final statusSerialBefore = controller.statusSerial;
+    final vaultTextBeforePin = File(controller.vaultPath).readAsStringSync();
+
+    // Pin places the newly pinned entry at index 0 of the pinned section.
+    expect(await controller.togglePinEntry('e2'), isTrue);
+    expect(await controller.togglePinEntry('e4'), isTrue);
+    expect(controller.pinnedEntries.map((e) => e.id).toList(), ['e4', 'e2']);
+    expect(controller.unpinnedEntries.map((e) => e.id).toList(), ['e1', 'e3']);
+    expect(controller.entries.map((e) => e.id).toList(), ['e4', 'e2', 'e1', 'e3']);
+    expect(controller.isEntryPinned('e2'), isTrue);
+    expect(controller.isEntryPinned('e1'), isFalse);
+    // Pinning is local-only and silent (no snackbar status bump, no vault rewrite).
+    expect(controller.statusSerial, statusSerialBefore);
+    expect(File(controller.vaultPath).readAsStringSync(), vaultTextBeforePin);
+
+    // Reordering inside the pinned section stays local-only and silent.
+    expect(await controller.reorderPinnedEntry(0, 1), isTrue);
+    expect(controller.pinnedEntries.map((e) => e.id).toList(), ['e2', 'e4']);
+    expect(controller.statusSerial, statusSerialBefore);
+    expect(File(controller.vaultPath).readAsStringSync(), vaultTextBeforePin);
+
+    // Reordering inside the unpinned section updates the vault file while
+    // keeping pinned entries at their original slots in the .2fav file.
+    expect(await controller.reorderUnpinnedEntry(1, 0), isTrue);
+    expect(controller.unpinnedEntries.map((e) => e.id).toList(), ['e3', 'e1']);
+    expect(controller.statusSerial, statusSerialBefore);
+
+    // Lock and unlock preserves both local pinned order and persisted vault order.
+    await controller.lock();
+    expect(await controller.unlockWithPassword('master-pass'), isTrue);
+    expect(controller.pinnedEntries.map((e) => e.id).toList(), ['e2', 'e4']);
+    expect(controller.unpinnedEntries.map((e) => e.id).toList(), ['e3', 'e1']);
+
+    // Unpinning restores the entry to its original slot in the .2fav file.
+    expect(await controller.togglePinEntry('e2'), isTrue);
+    expect(controller.pinnedEntries.map((e) => e.id).toList(), ['e4']);
+    expect(controller.unpinnedEntries.map((e) => e.id).toList(), ['e3', 'e2', 'e1']);
+
+    // Exported backup reflects the .2fav file order, not local pin order.
+    expect(await controller.exportBackup('bak-pass', 'order.2fav'), isTrue);
+    final exported = await VaultCrypto().decrypt(
+      utf8.decode(fileExchange.saved.last.bytes),
+      'bak-pass',
+    );
+    expect(exported.entries.map((e) => e.id).toList(), ['e3', 'e2', 'e1', 'e4']);
+
+    // Deleting a pinned entry removes it from local pinned IDs.
+    expect(await controller.deleteEntry('e4'), isTrue);
+    expect(controller.pinnedEntries, isEmpty);
+    expect((await SettingsStore().load()).pinnedEntryIds, isEmpty);
+
+    // Importing a backup clears all local pinned entries.
+    expect(await controller.togglePinEntry('e2'), isTrue);
+    expect(controller.pinnedEntries.map((e) => e.id).toList(), ['e2']);
+    final importFile = PickedFileData(
+      name: 'windows_quick_unlock.2fav',
+      bytes: Uint8List.fromList(utf8.encode(fixture('windows_quick_unlock.2fav'))),
+    );
+    expect(await controller.importBackup(importFile), VaultImportStatus.imported);
+    expect(controller.pinnedEntries, isEmpty);
+    expect((await SettingsStore().load()).pinnedEntryIds, isEmpty);
+
+    // Clearing or resetting the vault also clears local pinned entries.
+    final firstImportedId = controller.entries.first.id;
+    expect(await controller.togglePinEntry(firstImportedId), isTrue);
+    expect(await controller.clearAllEntries(), isTrue);
+    expect((await SettingsStore().load()).pinnedEntryIds, isEmpty);
   });
 }

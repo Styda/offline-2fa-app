@@ -11,7 +11,7 @@ import 'password_actions.dart';
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
 
-  static const String appVersion = '1.1.0';
+  static const String appVersion = '1.2.0';
   static const String appAuthor = 'Styda';
   static const String appContact = 'nico281@foxmail.com';
   static const String projectUrl = 'https://github.com/Styda/offline-2fa-app';
@@ -141,15 +141,6 @@ class SettingsPage extends StatelessWidget {
                   onTap: () => _clearVault(context, controller),
                 ),
               ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Text(
-              '${t.fmt('vaultLocation', [controller.vaultPath])}\n${t['recoveryCopyDir']}',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
             ),
           ),
           _sectionHeader(context, t['about']),

@@ -148,21 +148,40 @@ class VaultPayload {
     );
   }
 
-  VaultPayload? moveEntry(String id, int offset) {
-    if (offset == 0) {
+  VaultPayload? reorderSubset(List<String> orderedIds) {
+    if (orderedIds.length < 2) {
       return null;
     }
-    final index = entries.indexWhere((item) => item.id == id);
-    if (index < 0) {
+    final uniqueIds = orderedIds.toSet();
+    if (uniqueIds.length != orderedIds.length) {
       return null;
     }
-    final target = index + offset;
-    if (target < 0 || target >= entries.length) {
+    final entryById = <String, TotpEntry>{};
+    final slots = <int>[];
+    for (var i = 0; i < entries.length; i++) {
+      final entry = entries[i];
+      if (uniqueIds.contains(entry.id)) {
+        entryById[entry.id] = entry;
+        slots.add(i);
+      }
+    }
+    if (slots.length != orderedIds.length) {
+      return null;
+    }
+    var changed = false;
+    for (var i = 0; i < slots.length; i++) {
+      if (entries[slots[i]].id != orderedIds[i]) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
       return null;
     }
     final nextEntries = List<TotpEntry>.of(entries);
-    final item = nextEntries.removeAt(index);
-    nextEntries.insert(target, item);
+    for (var i = 0; i < slots.length; i++) {
+      nextEntries[slots[i]] = entryById[orderedIds[i]]!;
+    }
     return VaultPayload(version: version, entries: nextEntries);
   }
 

@@ -95,12 +95,98 @@ void main() {
     await tester.longPress(find.text('GitHub'));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Pin to top'), findsOneWidget);
     expect(find.text('Edit'), findsOneWidget);
     expect(find.text('Export entry'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
-    // The first entry cannot move up.
     expect(find.text('Move up'), findsNothing);
-    expect(find.text('Move down'), findsOneWidget);
+    expect(find.text('Move down'), findsNothing);
+  });
+
+  testWidgets('pinning shows indicator and divider, and unpinning restores order', (tester) async {
+    await tester.pumpWidget(wrap(const VaultPage()));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byIcon(Icons.drag_indicator), findsNWidgets(2));
+    expect(find.byType(ReorderableDragStartListener), findsNWidgets(2));
+    expect(find.byIcon(Icons.push_pin), findsNothing);
+    expect(find.byType(Divider), findsNothing);
+
+    // Long press the second entry and pin it.
+    await tester.longPress(find.text('(No issuer)'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Pin to top'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(controller.pinnedEntries.map((e) => e.id).toList(), ['entry-2']);
+    expect(find.byIcon(Icons.push_pin), findsOneWidget);
+    expect(find.byType(Divider), findsOneWidget);
+    // Each section now has only 1 entry, so drag handles stay visible but disabled.
+    expect(find.byIcon(Icons.drag_indicator), findsNWidgets(2));
+    expect(find.byType(ReorderableDragStartListener), findsNothing);
+    expect(
+      tester.getCenter(find.text('(No issuer)')).dy,
+      lessThan(tester.getCenter(find.text('GitHub')).dy),
+    );
+
+    // Long press the pinned entry and unpin it to restore its vault order.
+    await tester.longPress(find.text('(No issuer)'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Unpin'), findsOneWidget);
+    await tester.tap(find.text('Unpin'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(controller.pinnedEntries, isEmpty);
+    expect(find.byIcon(Icons.push_pin), findsNothing);
+    expect(find.byType(Divider), findsNothing);
+    expect(find.byType(ReorderableDragStartListener), findsNWidgets(2));
+    expect(
+      tester.getCenter(find.text('GitHub')).dy,
+      lessThan(tester.getCenter(find.text('(No issuer)')).dy),
+    );
+  });
+
+  testWidgets('dragging handle reorders entries within a section', (tester) async {
+    await tester.pumpWidget(wrap(const VaultPage()));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final handles = find.byType(ReorderableDragStartListener);
+    expect(handles, findsNWidgets(2));
+    final firstHandle = tester.getCenter(handles.first);
+    final secondHandle = tester.getCenter(handles.last);
+
+    final gesture = await tester.startGesture(firstHandle);
+    await tester.pump(const Duration(milliseconds: 50));
+    await gesture.moveBy(const Offset(0, 10));
+    await tester.pump(const Duration(milliseconds: 50));
+    const steps = 8;
+    final target = Offset(secondHandle.dx, secondHandle.dy + 20);
+    final start = firstHandle + const Offset(0, 10);
+    final step = Offset(
+      (target.dx - start.dx) / steps,
+      (target.dy - start.dy) / steps,
+    );
+    for (var i = 0; i < steps; i++) {
+      await gesture.moveBy(step);
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    await tester.pump(const Duration(milliseconds: 300));
+    await gesture.up();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    for (var i = 0; i < 100 && controller.busy; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(controller.entries.map((e) => e.id).toList(), ['entry-2', 'entry-1']);
   });
 
   testWidgets('empty vault shows guidance and add button', (tester) async {

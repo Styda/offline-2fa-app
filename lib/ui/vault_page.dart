@@ -212,9 +212,10 @@ class _VaultPageState extends State<VaultPage> {
     await controller.importQrImage(file);
   }
 
-  Future<void> _showEntryActions(TotpEntry entry, int index) async {
+  Future<void> _showEntryActions(TotpEntry entry) async {
     final controller = AppScope.read(context);
     final t = controller.text;
+    final isPinned = controller.isEntryPinned(entry.id);
     final subtitle = entry.issuer.trim().isEmpty
         ? entry.accountName
         : '${entry.issuer.trim()} · ${entry.accountName}';
@@ -229,22 +230,17 @@ class _VaultPageState extends State<VaultPage> {
               dense: true,
             ),
             ListTile(
+              leading: Icon(
+                isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+              ),
+              title: Text(isPinned ? t['unpin'] : t['pin']),
+              onTap: () => Navigator.of(ctx).pop('pin'),
+            ),
+            ListTile(
               leading: const Icon(Icons.edit_outlined),
               title: Text(t['edit']),
               onTap: () => Navigator.of(ctx).pop('edit'),
             ),
-            if (index > 0)
-              ListTile(
-                leading: const Icon(Icons.arrow_upward),
-                title: Text(t['moveUp']),
-                onTap: () => Navigator.of(ctx).pop('up'),
-              ),
-            if (index < controller.entries.length - 1)
-              ListTile(
-                leading: const Icon(Icons.arrow_downward),
-                title: Text(t['moveDown']),
-                onTap: () => Navigator.of(ctx).pop('down'),
-              ),
             ListTile(
               leading: const Icon(Icons.ios_share_outlined),
               title: Text(t['exportEntry']),
@@ -266,14 +262,12 @@ class _VaultPageState extends State<VaultPage> {
       return;
     }
     switch (action) {
+      case 'pin':
+        await controller.togglePinEntry(entry.id);
       case 'edit':
         await Navigator.of(context).push(
           MaterialPageRoute<void>(builder: (_) => EntryEditPage(existing: entry)),
         );
-      case 'up':
-        await controller.moveEntry(entry.id, -1);
-      case 'down':
-        await controller.moveEntry(entry.id, 1);
       case 'export':
         await Navigator.of(context).push(
           MaterialPageRoute<void>(builder: (_) => ExportEntryPage(entry: entry)),
@@ -281,6 +275,27 @@ class _VaultPageState extends State<VaultPage> {
       case 'delete':
         await _deleteEntry(entry);
     }
+  }
+
+  Widget _proxyDecorator(
+    Widget child,
+    int index,
+    Animation<double> animation,
+  ) {
+    return AnimatedBuilder(
+      animation: animation,
+      builder: (context, child) {
+        final value = Curves.easeInOut.transform(animation.value);
+        return Material(
+          type: MaterialType.transparency,
+          child: Transform.scale(
+            scale: 1.0 + 0.02 * value,
+            child: child,
+          ),
+        );
+      },
+      child: child,
+    );
   }
 
   Future<void> _deleteEntry(TotpEntry entry) async {
@@ -305,6 +320,9 @@ class _VaultPageState extends State<VaultPage> {
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
     final t = controller.text;
+    final pinned = controller.pinnedEntries;
+    final unpinned = controller.unpinnedEntries;
+    final hasBothSections = pinned.isNotEmpty && unpinned.isNotEmpty;
     _maybeOfferBiometric(controller);
     return Scaffold(
       appBar: AppBar(
@@ -331,20 +349,87 @@ class _VaultPageState extends State<VaultPage> {
           Expanded(
             child: controller.entries.isEmpty
                 ? _EmptyVault(text: t)
-                : ListView.builder(
-                    padding: const EdgeInsets.only(top: 8, bottom: 96),
-                    itemCount: controller.entries.length,
-                    itemBuilder: (context, index) {
-                      final entry = controller.entries[index];
-                      return EntryCard(
-                        key: ValueKey(entry.id),
-                        entry: entry,
-                        now: _now,
-                        text: t,
-                        onTap: () => _copyCode(entry),
-                        onLongPress: () => _showEntryActions(entry, index),
-                      );
-                    },
+                : CustomScrollView(
+                    slivers: [
+                      const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                      if (pinned.isNotEmpty)
+                        SliverReorderableList(
+                          key: const ValueKey('pinned_entries'),
+                          itemCount: pinned.length,
+                          proxyDecorator: _proxyDecorator,
+                          onReorderItem: (oldIndex, newIndex) {
+                            unawaited(
+                              controller.reorderPinnedEntry(
+                                oldIndex,
+                                newIndex,
+                              ),
+                            );
+                          },
+                          itemBuilder: (context, index) {
+                            final entry = pinned[index];
+                            final canReorder =
+                                !controller.busy && pinned.length > 1;
+                            return EntryCard(
+                              key: ValueKey(entry.id),
+                              entry: entry,
+                              now: _now,
+                              text: t,
+                              isPinned: true,
+                              reorderIndex: index,
+                              canReorder: canReorder,
+                              onTap: () => _copyCode(entry),
+                              onLongPress: () => _showEntryActions(entry),
+                            );
+                          },
+                        ),
+                      if (hasBothSections)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 20,
+                              vertical: 4,
+                            ),
+                            child: Divider(
+                              height: 1,
+                              thickness: 1,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .outlineVariant,
+                            ),
+                          ),
+                        ),
+                      if (unpinned.isNotEmpty)
+                        SliverReorderableList(
+                          key: const ValueKey('unpinned_entries'),
+                          itemCount: unpinned.length,
+                          proxyDecorator: _proxyDecorator,
+                          onReorderItem: (oldIndex, newIndex) {
+                            unawaited(
+                              controller.reorderUnpinnedEntry(
+                                oldIndex,
+                                newIndex,
+                              ),
+                            );
+                          },
+                          itemBuilder: (context, index) {
+                            final entry = unpinned[index];
+                            final canReorder =
+                                !controller.busy && unpinned.length > 1;
+                            return EntryCard(
+                              key: ValueKey(entry.id),
+                              entry: entry,
+                              now: _now,
+                              text: t,
+                              isPinned: false,
+                              reorderIndex: index,
+                              canReorder: canReorder,
+                              onTap: () => _copyCode(entry),
+                              onLongPress: () => _showEntryActions(entry),
+                            );
+                          },
+                        ),
+                      const SliverToBoxAdapter(child: SizedBox(height: 96)),
+                    ],
                   ),
           ),
         ],

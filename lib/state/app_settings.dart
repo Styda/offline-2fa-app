@@ -9,6 +9,7 @@ class AppSettings {
   AppThemeMode themeMode = AppThemeMode.system;
   int backgroundLockMinutes = 5;
   bool biometricPrompted = false;
+  List<String> pinnedEntryIds = <String>[];
 }
 
 class SettingsStore {
@@ -16,6 +17,7 @@ class SettingsStore {
   static const String _keyThemeMode = 'settings.theme_mode';
   static const String _keyBackgroundLock = 'settings.background_lock_minutes';
   static const String _keyBiometricPrompted = 'settings.biometric_prompted';
+  static const String _keyPinnedEntryIds = 'settings.pinned_entry_ids';
 
   Future<AppSettings> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -35,6 +37,12 @@ class SettingsStore {
       settings.backgroundLockMinutes = backgroundMinutes;
     }
     settings.biometricPrompted = prefs.getBool(_keyBiometricPrompted) ?? false;
+    final rawPinned = prefs.getStringList(_keyPinnedEntryIds) ?? const <String>[];
+    final seen = <String>{};
+    settings.pinnedEntryIds = <String>[
+      for (final id in rawPinned)
+        if (id.isNotEmpty && seen.add(id)) id,
+    ];
     return settings;
   }
 
@@ -44,5 +52,6 @@ class SettingsStore {
     await prefs.setString(_keyThemeMode, settings.themeMode.name);
     await prefs.setInt(_keyBackgroundLock, settings.backgroundLockMinutes);
     await prefs.setBool(_keyBiometricPrompted, settings.biometricPrompted);
+    await prefs.setStringList(_keyPinnedEntryIds, settings.pinnedEntryIds);
   }
 }
